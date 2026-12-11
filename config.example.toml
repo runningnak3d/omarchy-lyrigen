@@ -8,7 +8,9 @@
 # compute_type = "int8"    # int8 | int8_float16 | float16 | float32
 # beam_size = 1            # greedy decoding: fastest, fine for songs
 # language = null          # auto-detect; or "en", "ja", ...
-# separate = false         # demucs vocal isolation first (needs quality group)
+# separate = false         # demucs vocal isolation — whisper usually does
+#                           # BETTER on the full mix (in-the-wild training);
+#                           # flip to experiment
 
 # ---- Word filtering / line building ----
 # word_prob_min = 0.3      # drop whisper words below this probability

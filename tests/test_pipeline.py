@@ -10,6 +10,7 @@ from lyrigen.engine import (
     _coverage_ok,
     _coverage_score,
     _demucs_command,
+    _voiced_fraction,
     make_engine,
 )
 from lyrigen.segment import insert_gap_lines, words_to_lines
@@ -26,14 +27,38 @@ CFG = Config()
 # ---------------- coverage checks ----------------
 
 def test_coverage_ok_full_song():
-    words = [W("a", 0.0, 1.0), W("b", 200.0, 205.0)]
-    assert _coverage_ok(words, 240.0)   # 205/240 = 85%
+    # dense words reaching 85% in — end-reach AND voiced density both pass
+    words = [W(f"w{i}", i * 1.1, i * 1.1 + 0.7) for i in range(200)]
+    assert _coverage_ok(words, 240.0)
 
 
 def test_coverage_ok_rejects_stray_word():
     # one stray VAD moment ("Thank you.") on a 4-minute track
     words = [W("thank", 0.5, 0.7), W("you", 0.7, 1.0)]
     assert not _coverage_ok(words, 240.0)   # 1/240
+
+
+def test_coverage_ok_rejects_interior_void():
+    # fragments at the start, one chunk mid, a stray word at the very
+    # END — end-reach is 100% but the middle three minutes are a void
+    words = (
+        [W(f"w{i}", i * 1.2, i * 1.2 + 0.8) for i in range(10)]       # 0-12s
+        + [W(f"m{i}", 270.0 + i, 270.0 + i + 0.8) for i in range(8)]  # 270-278s
+        + [W("end", 432.0, 433.0)]                                    # 433s
+    )
+    assert _coverage_score(words, 433.0) > 0.99   # end-reach alone: full
+    assert _voiced_fraction(words, 433.0) < 0.06  # actual voiced: tiny
+    assert not _coverage_ok(words, 433.0)
+
+
+def test_coverage_ok_accepts_dense_song():
+    # ~55% voiced, reaches 90% in — a real full transcription
+    words = []
+    t = 0.0
+    while t < 210.0:
+        words.append(W("w", t, t + 0.55))
+        t += 1.0
+    assert _coverage_ok(words, 240.0)
 
 
 def test_coverage_ok_trusts_short_clips():

@@ -70,6 +70,16 @@ def _coverage_score(words: list[Word], duration: float) -> float:
     return min(1.0, words[-1].end / duration)
 
 
+def _voiced_fraction(words: list[Word], duration: float) -> float:
+    """Fraction of the audio covered by word spans — catches INTERIOR
+    voids that end-reach misses (a stray word near the end validates
+    nothing about the middle three minutes)."""
+    if not words or duration <= 0:
+        return 0.0
+    voiced = sum(max(0.0, w.end - w.start) for w in words)
+    return min(1.0, voiced / duration)
+
+
 def _coverage_ok(words: list[Word], duration: float) -> bool:
     """True when the transcription plausibly covers the file.
 
@@ -80,7 +90,8 @@ def _coverage_ok(words: list[Word], duration: float) -> bool:
     if duration <= 90 or not words:
         # <=90s: trust whatever came back (0 words handled by retry)
         return bool(words) if duration > 0 else True
-    return _coverage_score(words, duration) >= 0.45
+    return (_voiced_fraction(words, duration) >= 0.20
+            and _coverage_score(words, duration) >= 0.45)
 
 
 class FasterWhisperEngine:
@@ -146,7 +157,10 @@ class FasterWhisperEngine:
                 "— retrying without VAD"
             )
             plain = run(vad=False)
-            if _coverage_score(plain, duration) >= _coverage_score(words, duration):
+            # prefer whichever run heard more actual speech
+            plain_score = _voiced_fraction(plain, duration) + 0.5 * _coverage_score(plain, duration)
+            vad_score = _voiced_fraction(words, duration) + 0.5 * _coverage_score(words, duration)
+            if plain_score >= vad_score:
                 words = plain
         return words
 

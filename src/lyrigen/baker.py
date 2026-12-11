@@ -138,12 +138,18 @@ class Baker:
                                   seconds=time.time() - started)
 
             # Coverage guard: a transcription that only heard a sliver of
-            # the song (VAD strays, decode hiccups) must NOT be cached as
-            # a ready LRC — it would stick forever. Fail instead so the
-            # next play retries.
+            # the song (VAD strays, interior voids, decode hiccups) must
+            # NOT be cached as a ready LRC — it would stick forever. Fail
+            # instead so the next play retries. End-reach alone misses
+            # interior voids (a stray end word "covers" everything), so
+            # voiced density is checked too.
             duration = audio_duration(audio)
             reached = max((w.end for w in words), default=0.0)
-            if duration > 90 and reached < max(30.0, 0.35 * duration):
+            voiced = sum(max(0.0, w.end - w.start) for w in words)
+            if duration > 90 and (
+                reached < max(30.0, 0.35 * duration)
+                or voiced < 0.15 * duration
+            ):
                 return BakeResult(
                     job, False,
                     error=f"coverage too low: heard {reached:.0f}s of {duration:.0f}s",

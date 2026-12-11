@@ -12,13 +12,15 @@ device = "cuda"
 compute_type = "float16"
 beam_size = 5
 
-# whisperx: batched STT + phoneme-level forced alignment (best word
-# timing). Falls back to faster-whisper automatically if unavailable.
+# whisperx: faster-whisper STT + wav2vec2 phoneme-level forced alignment
+# (best word timing). Falls back to faster-whisper automatically if
+# unavailable.
 engine = "whisperx"
 
-# demucs htdemucs vocal isolation before STT — the single biggest
-# accuracy win for lyrics over full mixes.
-separate = true
+# demucs htdemucs vocal isolation: OFF by default — on the music tested,
+# whisper transcribed full mixes better than separation artifacts
+# (whisper is trained on in-the-wild audio). Flip to true to experiment.
+separate = false
 
 # Bigger jobs in flight; a 4090 chews through them.
 max_queue = 64
