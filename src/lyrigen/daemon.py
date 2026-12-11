@@ -289,29 +289,47 @@ class LyrigenHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "not found"})
 
     def _post_queue(self, data: dict) -> None:
-        ids = self._track_ids_from(data)
-        if not ids:
+        tracks = self._tracks_from(data)
+        if not tracks:
             self._send_json(400, {"error": "track_id(s) required"})
             return
-        # resolve metadata for unknown tracks so the queue is complete
-        unknown = [i for i in ids if not self.library.track(i)]
+        # resolve metadata ONLY for bare ids we don't know — the UI
+        # passes full track objects, so queueing is instant
+        unknown = [t["id"] for t in tracks if not self.library.track(t["id"])]
         if unknown:
             try:
                 for t in sources.resolve(self.cfg, unknown):
                     self.library.upsert_track(t)
             except Exception as exc:  # noqa: BLE001 — queue anyway
                 print(f"[lyrigen] resolve failed for queue: {exc}")
-        tracks = self.library.tracks(ids)
-        if not tracks:
-            self._send_json(404, {"error": "could not resolve tracks"})
-            return
+        # prefer full library rows (resolved metadata), fall back to
+        # whatever the caller passed
+        by_id = {t["id"]: t for t in self.library.tracks(
+            [t["id"] for t in tracks])}
+        full = [by_id.get(t["id"], t) for t in tracks]
         play_now = bool(data.get("play_now", False))
-        if play_now:
-            self.player.play_tracks(tracks, append=False)
-        else:
-            self.player.play_tracks(tracks, append=True)
+        self.player.play_tracks(full, append=not play_now)
         self._send_json(200, {"ok": True, "queued": len(tracks),
                               "play_now": play_now})
+
+    def _tracks_from(self, data: dict) -> list[dict]:
+        """Accepts {track: {...}} | {track_ids: [...]} | {track_id} —
+        objects carry their own metadata (instant), bare ids resolve."""
+        if isinstance(data.get("track"), dict) and data["track"].get("id"):
+            return [data["track"]]
+        if isinstance(data.get("tracks"), list):
+            out = []
+            for t in data["tracks"]:
+                if isinstance(t, dict) and t.get("id"):
+                    out.append(t)
+                elif str(t).strip():
+                    out.append({"id": str(t)})
+            return out
+        if isinstance(data.get("track_ids"), list):
+            return [{"id": str(t)} for t in data["track_ids"] if str(t).strip()]
+        if data.get("track_id"):
+            return [{"id": str(data["track_id"])}]
+        return []
 
     def _post_station_play(self, data: dict) -> None:
         station_id = str(data.get("station_id") or data.get("id") or "").strip()
