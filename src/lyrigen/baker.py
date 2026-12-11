@@ -20,7 +20,12 @@ from pathlib import Path
 from lyrigen.acquire import AcquireError, resolve
 from lyrigen.cache import LyricsCache, cache_key
 from lyrigen.config import Config
-from lyrigen.engine import FasterWhisperEngine, Word, audio_duration, separate_vocals
+from lyrigen.engine import (
+    Word,
+    audio_duration,
+    make_engine,
+    separate_vocals,
+)
 from lyrigen.lrc import format_lrc, plain_text_from_lrc
 from lyrigen.segment import insert_gap_lines, words_to_lines
 from lyrigen.align import align_to_text
@@ -64,7 +69,7 @@ class Baker:
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self.cache = LyricsCache(cfg)
-        self._engine: FasterWhisperEngine | None = None
+        self._engine: object | None = None
         self.state = _QueueState()
         self._worker: threading.Thread | None = None
         self.on_result: list = []   # callbacks(BakeResult), run in worker
@@ -144,9 +149,9 @@ class Baker:
             for td in temp_dirs:
                 shutil.rmtree(td, ignore_errors=True)
 
-    def engine(self) -> FasterWhisperEngine:
+    def engine(self):
         if self._engine is None:
-            self._engine = FasterWhisperEngine(self.cfg)
+            self._engine = make_engine(self.cfg)
         return self._engine
 
     # ---------------- Background queue ----------------

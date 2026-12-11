@@ -1,7 +1,16 @@
 import math
+import sys
 
 from lyrigen.config import Config
-from lyrigen.engine import Word, _coverage_ok, _coverage_score
+from lyrigen.engine import (
+    FasterWhisperEngine,
+    WhisperXEngine,
+    Word,
+    _coverage_ok,
+    _coverage_score,
+    _demucs_command,
+    make_engine,
+)
 from lyrigen.segment import insert_gap_lines, words_to_lines
 from lyrigen.align import align_to_text
 
@@ -39,6 +48,43 @@ def test_coverage_score_monotonic():
     short = [W("a", 0.0, 10.0)]
     long_ = [W("a", 0.0, 10.0), W("b", 100.0, 200.0)]
     assert _coverage_score(long_, 240.0) > _coverage_score(short, 240.0)
+
+
+# ---------------- engine factory / demucs wiring ----------------
+
+def test_engine_factory_default():
+    assert isinstance(make_engine(Config()), FasterWhisperEngine)
+
+
+def test_engine_factory_whisperx():
+    eng = make_engine(Config(engine="whisperx"))
+    try:
+        import whisperx  # noqa: F401
+
+        assert isinstance(eng, WhisperXEngine)
+    except ImportError:
+        # graceful fallback when the quality group isn't installed
+        assert isinstance(eng, FasterWhisperEngine)
+
+
+def test_demucs_command_uses_config_device():
+    for device in ("cpu", "cuda"):
+        cfg = Config(device=device)
+        cmd = _demucs_command("song.m4a", cfg, "/tmp/out")
+        assert cmd[0] == sys.executable          # venv python, not PATH
+        assert cmd[cmd.index("--device") + 1] == device
+        assert cmd[cmd.index("--two-stems") + 1] == "vocals"
+        assert cmd[cmd.index("-n") + 1] == "htdemucs"
+        assert cmd[-1] == "song.m4a"
+
+
+def test_config_loads_engine_field(tmp_path):
+    p = tmp_path / "config.toml"
+    p.write_text('engine = "whisperx"\nmodel = "medium"\nseparate = true\n')
+    cfg = Config.load(p)
+    assert cfg.engine == "whisperx"
+    assert cfg.model == "medium"
+    assert cfg.separate is True
 
 
 # ---------------- words_to_lines ----------------

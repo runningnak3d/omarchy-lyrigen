@@ -23,3 +23,10 @@ build-backend = "uv_build"
 dev = [
     "pytest>=9.2.0",
 ]
+# The fast-hardware stack: whisperx (wav2vec2 forced alignment) and demucs
+# (vocal separation). GPU-class on CUDA; slow but functional on CPU.
+# Install with: uv sync --group quality
+quality = [
+    "whisperx>=3.2",
+    "demucs>=4.0",
+]

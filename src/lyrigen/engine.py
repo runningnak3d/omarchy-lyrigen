@@ -1,12 +1,17 @@
 """Transcription engines. All return a flat list of Word timestamps.
 
-Swappable by design: FasterWhisperEngine today; whisperx / whisper.cpp
-drop-ins for the faster hardware later.
+Swappable by design, selected via config `engine`:
+- FasterWhisperEngine: faster-whisper (CTranslate2) + DTW word timestamps.
+  Default; CPU-viable (int8).
+- WhisperXEngine: whisperx — batched STT plus wav2vec2 phoneme-level forced
+  alignment. The best word timing; wants CUDA (see the `quality` dependency
+  group). Falls back to faster-whisper when unavailable or failing.
 """
 
 from __future__ import annotations
 
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -141,23 +146,130 @@ class FasterWhisperEngine:
         return words
 
 
+class WhisperXEngine:
+    """whisperx: batched STT + wav2vec2 forced alignment (GPU-class).
+
+    Word timings come from a phoneme-level aligner rather than whisper's
+    cross-attention DTW — visibly tighter karaoke sync. Requires the
+    `quality` dependency group (`uv sync --group quality`); worth it on
+    CUDA hardware. Any whisperx failure falls back to faster-whisper so
+    a missing/broken install never blocks bakes.
+    """
+
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self._model = None
+        self._fallback: FasterWhisperEngine | None = None
+
+    def _get_model(self):
+        if self._model is None:
+            import whisperx
+
+            self._model = whisperx.load_model(
+                self.cfg.model,
+                self.cfg.device,
+                compute_type=self.cfg.compute_type,
+                language=self.cfg.language,
+            )
+        return self._model
+
+    def transcribe(self, audio_path: str, *, initial_prompt: str | None = None) -> list[Word]:
+        try:
+            return self._transcribe_whisperx(audio_path)
+        except Exception as exc:  # noqa: BLE001 — degrade, don't fail the bake
+            print(f"[lyrigen] whisperx failed ({exc}) — falling back to faster-whisper")
+            if self._fallback is None:
+                self._fallback = FasterWhisperEngine(self.cfg)
+            return self._fallback.transcribe(
+                audio_path, initial_prompt=initial_prompt
+            )
+
+    def _transcribe_whisperx(self, audio_path: str) -> list[Word]:
+        import whisperx
+
+        model = self._get_model()
+        audio = whisperx.load_audio(audio_path)
+        result = model.transcribe(
+            audio, batch_size=16, language=self.cfg.language
+        )
+        language = result.get("language") or "en"
+
+        # wav2vec2 forced alignment — the whole point of this engine
+        try:
+            align_model, metadata = whisperx.load_align_model(
+                language_code=language, device=self.cfg.device
+            )
+            result = whisperx.align(
+                result["segments"], align_model, metadata, audio,
+                self.cfg.device, return_char_alignments=False,
+            )
+        except Exception as exc:  # noqa: BLE001 — alignment optional
+            print(f"[lyrigen] whisperx alignment unavailable ({exc}) "
+                  "— using segment timings")
+
+        words: list[Word] = []
+        for segment in result.get("segments", []):
+            seg_words = segment.get("words")
+            if seg_words:
+                for w in seg_words:
+                    text = (w.get("word") or "").strip()
+                    start, end = w.get("start"), w.get("end")
+                    if not text or start is None or end is None:
+                        continue
+                    words.append(Word(text, float(start), float(end),
+                                      float(w.get("score") or 0.9)))
+            elif segment.get("text", "").strip():
+                # No word list (alignment skipped): keep the segment as
+                # one span so the line builder still has material.
+                text = segment["text"].strip()
+                words.append(Word(
+                    text, float(segment["start"]), float(segment["end"]), 0.8
+                ))
+        return words
+
+
+def make_engine(cfg: Config) -> "FasterWhisperEngine | WhisperXEngine":
+    """Engine factory honoring cfg.engine, with graceful fallback."""
+    if cfg.engine == "whisperx":
+        try:
+            import whisperx  # noqa: F401
+        except ImportError:
+            print("[lyrigen] engine=whisperx but whisperx is not installed "
+                  "(uv sync --group quality) — using faster-whisper")
+            return FasterWhisperEngine(cfg)
+        return WhisperXEngine(cfg)
+    return FasterWhisperEngine(cfg)
+
+
+def _demucs_command(audio_path: str, cfg: Config, outdir: str) -> list[str]:
+    """demucs vocal-separation command. GPU when the config says cuda."""
+    return [
+        sys.executable, "-m", "demucs",
+        "--two-stems", "vocals",
+        "-n", "htdemucs",
+        "--device", cfg.device,
+        "--out", outdir,
+        audio_path,
+    ]
+
+
 def separate_vocals(audio_path: str, cfg: Config) -> str | None:
-    """Optional demucs vocal isolation. Returns vocals path, or None on
-    absence/failure (caller proceeds with the original mix)."""
+    """Optional demucs vocal isolation. Returns the vocals path, or None
+    on absence/failure (caller proceeds with the original mix)."""
     try:
         import shutil
 
         if shutil.which(cfg.ffmpeg) is None:
             raise EngineError("ffmpeg not found")
+        outdir = tempfile.mkdtemp(prefix="lyrigen-demucs-")
+        cmd = _demucs_command(audio_path, cfg, outdir)
         proc = subprocess.run(
-            ["python", "-m", "demucs", "--two-stems", "vocals", "-n", "htdemucs",
-             "--out", tempfile.mkdtemp(prefix="lyrigen-demucs-"), audio_path],
-            capture_output=True, text=True, timeout=cfg.job_timeout_s,
+            cmd, capture_output=True, text=True, timeout=cfg.job_timeout_s,
         )
         if proc.returncode != 0:
             raise EngineError(f"demucs failed: {proc.stderr[-300:]}")
         base = Path(audio_path).stem
-        vocals = Path(proc.args[proc.args.index("--out") + 1]) / "htdemucs" / base / "vocals.wav"
+        vocals = Path(outdir) / "htdemucs" / base / "vocals.wav"
         if not vocals.exists():
             raise EngineError("demucs produced no vocals stem")
         return str(vocals)

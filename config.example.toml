@@ -2,12 +2,13 @@
 # Defaults (shown) are tuned for an 8-core laptop CPU.
 
 # ---- Engine (faster-whisper) ----
+# engine = "faster-whisper"  # faster-whisper | whisperx (quality group)
 # model = "small"          # tiny | base | small | medium | large-v3
 # device = "cpu"           # cpu | cuda
 # compute_type = "int8"    # int8 | int8_float16 | float16 | float32
 # beam_size = 1            # greedy decoding: fastest, fine for songs
 # language = null          # auto-detect; or "en", "ja", ...
-# separate = false         # demucs vocal isolation first (needs demucs; slow on CPU)
+# separate = false         # demucs vocal isolation first (needs quality group)
 
 # ---- Word filtering / line building ----
 # word_prob_min = 0.3      # drop whisper words below this probability

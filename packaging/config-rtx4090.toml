@@ -1,0 +1,25 @@
+# lyrigen config for RTX 4090-class hardware.
+#
+# 1. uv sync --group quality     (whisperx + demucs + CUDA torch)
+# 2. cp packaging/config-rtx4090.toml ~/.config/lyrigen/config.toml
+# 3. systemctl --user restart lyrigen
+#
+# Expected: a 4-minute song bakes in well under a minute, with demucs
+# vocal isolation and wav2vec2-aligned word timings.
+
+model = "large-v3"
+device = "cuda"
+compute_type = "float16"
+beam_size = 5
+
+# whisperx: batched STT + phoneme-level forced alignment (best word
+# timing). Falls back to faster-whisper automatically if unavailable.
+engine = "whisperx"
+
+# demucs htdemucs vocal isolation before STT — the single biggest
+# accuracy win for lyrics over full mixes.
+separate = true
+
+# Bigger jobs in flight; a 4090 chews through them.
+max_queue = 64
+job_timeout_s = 900

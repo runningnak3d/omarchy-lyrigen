@@ -69,14 +69,23 @@ systemctl --user daemon-reload && systemctl --user enable --now lyrigen
 ## Configuration
 
 `~/.config/lyrigen/config.toml` — see `config.example.toml`. Defaults target an
-8-core laptop CPU (`small`, int8, greedy). On faster hardware:
+8-core laptop CPU (`small`, int8, greedy). For an RTX 4090-class box:
 
-```toml
-model = "large-v3"
-device = "cuda"
-compute_type = "float16"
-separate = true          # demucs vocal isolation — the big accuracy win
 ```
+uv sync --group quality          # whisperx + demucs (+ CUDA torch)
+cp packaging/config-rtx4090.toml ~/.config/lyrigen/config.toml
+systemctl --user restart lyrigen
+```
+
+`config-rtx4090.toml` enables the full quality stack: `large-v3` float16,
+`engine = "whisperx"` (batched STT + wav2vec2 phoneme-level forced alignment —
+tighter word timing than whisper's DTW), and `separate = true` (demucs
+`htdemucs` vocal isolation — the biggest accuracy win for lyrics over full
+mixes). Every stage degrades gracefully: no whisperx → faster-whisper, no
+demucs → transcribe the mix, no CUDA → CPU (slow but identical output).
+
+The quality stack also runs on CPU (`engine`, `separate` on, `device = "cpu"`)
+— same output, ~10–50x slower per bake.
 
 ## Performance notes (Ryzen 7 7735HS, CPU)
 

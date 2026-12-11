@@ -21,6 +21,7 @@ from lyrigen.config import Config
 
 
 def _common_engine_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--engine", default=None, choices=["faster-whisper", "whisperx"])
     p.add_argument("--model", default=None, help="whisper model (default small)")
     p.add_argument("--device", default=None, help="cpu | cuda")
     p.add_argument("--compute-type", default=None, help="int8, int8_float16, ...")
@@ -29,7 +30,7 @@ def _common_engine_args(p: argparse.ArgumentParser) -> None:
 
 
 def _apply_overrides(cfg: Config, args: argparse.Namespace) -> Config:
-    for field in ("model", "device", "compute_type", "separate"):
+    for field in ("engine", "model", "device", "compute_type", "separate"):
         value = getattr(args, field, None)
         if value is not None:
             setattr(cfg, field, value)

@@ -20,6 +20,7 @@ DEFAULT_PORT = 8741
 @dataclass
 class Config:
     # Engine
+    engine: str = "faster-whisper"  # faster-whisper | whisperx (quality group)
     model: str = "small"            # tiny | base | small | medium | large-v3
     device: str = "cpu"             # cpu | cuda (on the fast box)
     compute_type: str = "int8"      # int8 | int8_float16 | float16 | float32
