@@ -1,0 +1,22 @@
+[Unit]
+Description=Lyrigen — built-in YouTube music player (mpv)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Idle mpv driven over JSON IPC by the lyrigen daemon. Audio-only:
+# searches resolve bestaudio via yt-dlp (unauthenticated — no account
+# touches playback). MPRIS comes from the system mpv-mpris plugin, so
+# the bar's now-playing, lyrics and karaoke follow this player.
+# %t = $XDG_RUNTIME_DIR; the socket dir must exist before mpv starts.
+ExecStartPre=/bin/sh -c 'mkdir -p %t/lyrigen'
+ExecStart=/usr/bin/mpv --idle=yes --force-window=no --no-video \
+    --ytdl-format=bestaudio/best \
+    --keep-open=no --no-terminal --pause=no \
+    --input-ipc-server=%t/lyrigen/mpv.sock
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

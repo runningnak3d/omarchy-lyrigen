@@ -15,6 +15,7 @@ Endpoints (all JSON unless noted):
 from __future__ import annotations
 
 import json
+import subprocess
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -155,13 +156,33 @@ class LyrigenHandler(BaseHTTPRequestHandler):
         self._send_json(code, {"status": state})
 
     def _handle_play(self, data: dict) -> None:
-        """Load a URL in the user's browser: the EXISTING YouTube tab via
-        Marionette when possible (Firefox must run with --marionette),
-        else the caller opens a new tab."""
+        """Play a URL. Routing order honors cfg.player:
+        mpv (built-in player, no browser/account) -> browser (Marionette
+        tab-reuse) -> new-tab (caller xdg-opens)."""
         url = str(data.get("url") or "")
+        title = str(data.get("title") or "")
+        artist = str(data.get("artist") or "")
         if not url.startswith(("http://", "https://")):
             self._send_json(400, {"error": "url required"})
             return
+
+        if self.cfg.player == "mpv":
+            try:
+                # starting the built-in player pauses whatever else is
+                # playing — new music means the old music stops
+                try:
+                    subprocess.run(
+                        ["playerctl", "-a", "pause"],
+                        capture_output=True, timeout=5,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                self.get_player().play(url, title=title, artist=artist)
+                self._send_json(200, {"ok": True, "method": "player"})
+                return
+            except Exception as exc:  # noqa: BLE001 — fall through
+                print(f"[lyrigen] mpv player failed ({exc}) — trying browser")
+
         from lyrigen import browser
 
         try:
@@ -170,11 +191,19 @@ class LyrigenHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "method": "tab",
                                       "previous": previous})
                 return
-            # Marionette is up but there's no YouTube tab to reuse
             self._send_json(200, {"ok": True, "method": "new-tab"})
         except Exception as exc:  # noqa: BLE001 — marionette down/broken
             self._send_json(200, {"ok": True, "method": "new-tab",
                                   "reason": str(exc)[:150]})
+
+    _player = None
+
+    def get_player(self):
+        if self._player is None:
+            from lyrigen.player import MpvPlayer
+
+            self._player = MpvPlayer(self.cfg)
+        return self._player
 
     def _handle_transcribe(self, data: dict) -> None:
         file_url = str(data.get("fileUrl") or "")

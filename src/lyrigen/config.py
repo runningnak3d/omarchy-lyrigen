@@ -7,6 +7,7 @@ small model, int8, greedy decoding. On faster hardware, flip `model`,
 
 from __future__ import annotations
 
+import os
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -57,6 +58,20 @@ class Config:
     # Job queue
     max_queue: int = 32
     job_timeout_s: int = 1800
+
+    # Playback: where searches play. mpv = the built-in controllable
+    # player (no browser, no account); browser = Marionette tab-reuse
+    # (Firefox must run with --marionette); new-tab = xdg-open fallback.
+    player: str = "mpv"
+    mpv_socket: str = ""            # default: $XDG_RUNTIME_DIR/lyrigen/mpv.sock
+    radio: bool = True              # keep music rolling when the queue runs dry
+
+    @property
+    def mpv_socket_path(self) -> str:
+        if self.mpv_socket:
+            return self.mpv_socket
+        runtime = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/1000"
+        return str(Path(runtime) / "lyrigen" / "mpv.sock")
 
     extra: dict = field(default_factory=dict)
 
