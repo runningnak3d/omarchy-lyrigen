@@ -69,6 +69,17 @@ class LyrigenHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True})
         elif parsed.path == "/api/status":
             self._send_json(200, self.baker.snapshot())
+        elif parsed.path == "/api/duration":
+            q = urllib.parse.parse_qs(parsed.query)
+            url = (q.get("url") or [""])[0]
+            if not url or not url.startswith(("http://", "https://")):
+                self._send_json(400, {"error": "url required"})
+                return
+            dur = self.baker.media_duration(url)
+            if dur is None or dur <= 0:
+                self._send_json(404, {"error": "no duration"})
+            else:
+                self._send_json(200, {"duration": dur})
         elif parsed.path == "/api/lyrics":
             q = urllib.parse.parse_qs(parsed.query)
             artist = (q.get("artist") or [""])[0]

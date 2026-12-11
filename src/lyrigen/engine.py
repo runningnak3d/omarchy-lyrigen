@@ -89,6 +89,7 @@ class FasterWhisperEngine:
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self._model = None
+        self.last_language: str | None = None
 
     def _get_model(self):
         if self._model is None:
@@ -115,12 +116,13 @@ class FasterWhisperEngine:
         )
 
         def run(vad: bool) -> list[Word]:
-            segments, _info = model.transcribe(
+            segments, info = model.transcribe(
                 audio_path,
                 vad_filter=vad,
                 vad_parameters={"min_silence_duration_ms": 500, "speech_pad_ms": 200},
                 **kwargs,
             )
+            self.last_language = info.language
             words: list[Word] = []
             for segment in segments:
                 for w in segment.words or []:
@@ -162,112 +164,131 @@ def _ensure_nltk_data() -> None:
 
 
 class WhisperXEngine:
-    """whisperx: batched STT + wav2vec2 forced alignment (GPU-class).
+    """wav2vec2 phoneme alignment on top of faster-whisper STT.
 
-    Word timings come from a phoneme-level aligner rather than whisper's
-    cross-attention DTW — visibly tighter karaoke sync. Requires the
-    `quality` dependency group (`uv sync --group quality`); worth it on
-    CUDA hardware. Any whisperx failure falls back to faster-whisper so
-    a missing/broken install never blocks bakes.
+    whisperx's own batched STT decodes segments independently with no
+    context carry — on music it drops lyric text noticeably worse than
+    faster-whisper's sequential decoding (field-verified). So STT runs
+    through faster-whisper (adaptive VAD, coverage retry) and only the
+    word/character ALIGNMENT uses whisperx's wav2vec2 models — the part
+    it's actually best at. Word and syllable timings come from the
+    phoneme aligner; any align failure keeps the faster-whisper word
+    timings. Requires the `quality` dependency group.
     """
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
-        self._model = None
-        self._fallback: FasterWhisperEngine | None = None
-
-    def _get_model(self):
-        if self._model is None:
-            import whisperx
-
-            _ensure_nltk_data()
-            self._model = whisperx.load_model(
-                self.cfg.model,
-                self.cfg.device,
-                compute_type=self.cfg.compute_type,
-                language=self.cfg.language,
-            )
-        return self._model
+        self._stt = FasterWhisperEngine(cfg)
+        self._align_model = None
+        self._align_meta = None
+        self._align_lang: str | None = None
 
     def transcribe(self, audio_path: str, *, initial_prompt: str | None = None) -> list[Word]:
+        words = self._stt.transcribe(audio_path, initial_prompt=initial_prompt)
+        if not words:
+            return words
         try:
-            return self._transcribe_whisperx(audio_path)
+            aligned = self._align(audio_path, words)
+            if aligned:
+                return aligned
         except Exception as exc:  # noqa: BLE001 — degrade, don't fail the bake
-            print(f"[lyrigen] whisperx failed ({exc}) — falling back to faster-whisper")
-            if self._fallback is None:
-                self._fallback = FasterWhisperEngine(self.cfg)
-            return self._fallback.transcribe(
-                audio_path, initial_prompt=initial_prompt
-            )
+            print(f"[lyrigen] whisperx alignment failed ({exc}) — "
+                  "keeping faster-whisper word timings")
+        return words
 
-    def _transcribe_whisperx(self, audio_path: str) -> list[Word]:
+    def _get_align_model(self, language: str):
         import whisperx
 
-        model = self._get_model()
-        audio = whisperx.load_audio(audio_path)
-        result = model.transcribe(
-            audio, batch_size=16, language=self.cfg.language
-        )
-        language = result.get("language") or "en"
-
-        # wav2vec2 forced alignment — the whole point of this engine.
-        # Character alignments feed the syllable-level karaoke timing.
-        try:
-            align_model, metadata = whisperx.load_align_model(
+        if self._align_model is None or self._align_lang != language:
+            _ensure_nltk_data()
+            self._align_model, self._align_meta = whisperx.load_align_model(
                 language_code=language, device=self.cfg.device
             )
-            result = whisperx.align(
-                result["segments"], align_model, metadata, audio,
-                self.cfg.device, return_char_alignments=True,
-            )
-        except Exception as exc:  # noqa: BLE001 — alignment optional
-            print(f"[lyrigen] whisperx alignment unavailable ({exc}) "
-                  "— using segment timings")
+            self._align_lang = language
+        return self._align_model, self._align_meta
 
-        words: list[Word] = []
-        for segment in result.get("segments", []):
-            # Char alignments arrive as one flat list per segment; group
-            # them into per-word lists split on the space records.
-            char_groups: list[list[tuple[str, float | None, float | None]]] = [[]]
-            for rec in segment.get("chars") or []:
-                ch = rec.get("char")
-                if ch is None:
-                    continue
-                if ch == " ":
-                    char_groups.append([])
-                else:
-                    char_groups[-1].append((ch, rec.get("start"), rec.get("end")))
+    def _align(self, audio_path: str, stt_words: list[Word]) -> list[Word] | None:
+        import whisperx
 
-            seg_words = segment.get("words")
-            if seg_words:
-                gi = 0
-                for w in seg_words:
-                    text = (w.get("word") or "").strip()
-                    start, end = w.get("start"), w.get("end")
-                    if not text or start is None or end is None:
-                        continue
-                    # pop groups until a non-empty one — the char stream
-                    # carries leading/trailing/double space records that
-                    # would otherwise desync word -> group by one
-                    chars = None
-                    while gi < len(char_groups):
-                        group = char_groups[gi]
-                        gi += 1
-                        if group:
-                            chars = group
-                            break
-                    words.append(Word(
-                        text, float(start), float(end),
-                        float(w.get("score") or 0.9), chars,
-                    ))
-            elif segment.get("text", "").strip():
-                # No word list (alignment skipped): keep the segment as
-                # one span so the line builder still has material.
-                text = segment["text"].strip()
-                words.append(Word(
-                    text, float(segment["start"]), float(segment["end"]), 0.8
-                ))
-        return words
+        segments = _align_segments(stt_words)
+        if not segments:
+            return None
+        audio = whisperx.load_audio(audio_path)
+        language = self._stt.last_language or "en"
+        model, meta = self._get_align_model(language)
+        result = whisperx.align(
+            segments, model, meta, audio,
+            self.cfg.device, return_char_alignments=True,
+        )
+        aligned = _collect_aligned_words(result)
+        if aligned is None or len(aligned) != len(stt_words):
+            # token mismatch — don't gamble on a partial mapping
+            return None
+        return aligned
+
+
+def _align_segments(words: list[Word], max_span: float = 28.0,
+                    split_gap: float = 2.0) -> list[dict]:
+    """Group STT words into pseudo-segments for whisperx.align(): caps
+    spans (~28s windows like whisper's own) and splits at word gaps so
+    sentence re-splitting lands on natural boundaries."""
+    groups: list[list[Word]] = []
+    cur: list[Word] = []
+    for w in words:
+        if cur:
+            span = w.end - cur[0].start
+            gap = w.start - cur[-1].end
+            if span >= max_span or gap >= split_gap:
+                groups.append(cur)
+                cur = []
+        cur.append(w)
+    if cur:
+        groups.append(cur)
+    return [
+        {"text": " ".join(w.text for w in g),
+         "start": g[0].start, "end": g[-1].end}
+        for g in groups
+    ]
+
+
+def _collect_aligned_words(result: dict) -> list[Word] | None:
+    """Flatten whisperx.align output back into Words, carrying the
+    per-word character records (grouped from the segment-level flat
+    char list, skipping the empty groups that leading/double spaces
+    produce — they desync word -> chars by one)."""
+    words: list[Word] = []
+    for segment in result.get("segments", []):
+        char_groups: list[list[tuple[str, float | None, float | None]]] = [[]]
+        for rec in segment.get("chars") or []:
+            ch = rec.get("char")
+            if ch is None:
+                continue
+            if ch == " ":
+                char_groups.append([])
+            else:
+                char_groups[-1].append((ch, rec.get("start"), rec.get("end")))
+
+        seg_words = segment.get("words")
+        if not seg_words:
+            continue
+        gi = 0
+        for w in seg_words:
+            text = (w.get("word") or "").strip()
+            start, end = w.get("start"), w.get("end")
+            if not text or start is None or end is None:
+                continue
+            chars = None
+            while gi < len(char_groups):
+                group = char_groups[gi]
+                gi += 1
+                if group:
+                    chars = group
+                    break
+            words.append(Word(
+                text, float(start), float(end),
+                float(w.get("score") or 0.9), chars,
+            ))
+    return words or None
 
 
 def make_engine(cfg: Config) -> "FasterWhisperEngine | WhisperXEngine":

@@ -6,6 +6,7 @@ from lyrigen.engine import (
     FasterWhisperEngine,
     WhisperXEngine,
     Word,
+    _align_segments,
     _coverage_ok,
     _coverage_score,
     _demucs_command,
@@ -85,6 +86,36 @@ def test_config_loads_engine_field(tmp_path):
     assert cfg.engine == "whisperx"
     assert cfg.model == "medium"
     assert cfg.separate is True
+
+
+# ---------------- align segment grouping / duration parsing ----------------
+
+def test_align_segments_caps_and_splits():
+    # 10 words, contiguous, 4s each -> spans exceed 28s, split into groups
+    words = [W(f"w{i}", i * 4.0, i * 4.0 + 2.0) for i in range(10)]
+    segs = _align_segments(words)
+    assert len(segs) >= 2
+    for s in segs:
+        assert s["end"] - s["start"] < 28.0 + 4.0
+    # text joined, boundaries at word starts
+    assert segs[0]["start"] == 0.0
+    assert segs[0]["text"].startswith("w0")
+
+
+def test_align_segments_splits_at_gaps():
+    words = [W("a", 0.0, 1.0), W("b", 10.0, 11.0)]
+    segs = _align_segments(words)
+    assert len(segs) == 2   # 9s gap splits
+
+
+def test_parse_duration():
+    from lyrigen.baker import _parse_duration
+    assert _parse_duration("213") == 213.0
+    assert _parse_duration("3:33") == 213.0
+    assert _parse_duration("1:03:33") == 3813.0
+    assert _parse_duration("") is None
+    assert _parse_duration("live") is None
+    assert _parse_duration("12.5") == 12.5
 
 
 # ---------------- words_to_lines ----------------

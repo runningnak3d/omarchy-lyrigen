@@ -10,7 +10,9 @@ CPU-bound; serialize, dedupe by cache key).
 
 from __future__ import annotations
 
+import re
 import shutil
+import subprocess
 import threading
 import time
 from collections import deque
@@ -29,6 +31,22 @@ from lyrigen.engine import (
 from lyrigen.lrc import format_lrc, plain_text_from_lrc
 from lyrigen.segment import insert_gap_lines, words_to_lines
 from lyrigen.align import align_to_text
+
+
+def _parse_duration(text: str) -> float | None:
+    """yt-dlp --get-duration output: '213', '3:33', or '1:03:33'."""
+    text = (text or "").strip().splitlines()[0].strip() if text else ""
+    if not text:
+        return None
+    if re.fullmatch(r"\d+(\.\d+)?", text):
+        return float(text)
+    parts = text.split(":")
+    if 1 <= len(parts) <= 3 and all(p.strip().isdigit() for p in parts):
+        secs = 0
+        for p in parts:
+            secs = secs * 60 + int(p)
+        return float(secs)
+    return None
 
 
 @dataclass
@@ -73,6 +91,25 @@ class Baker:
         self.state = _QueueState()
         self._worker: threading.Thread | None = None
         self.on_result: list = []   # callbacks(BakeResult), run in worker
+        self._durations: dict[str, float] = {}   # url -> seconds
+
+    def media_duration(self, url: str) -> float | None:
+        """Media duration via yt-dlp metadata (no download), cached.
+        For the panels: Firefox withholds mpris:length while playing."""
+        if url in self._durations:
+            return self._durations[url]
+        try:
+            proc = subprocess.run(
+                [self.cfg.yt_dlp, "--get-duration", "--no-playlist", "-q", url],
+                capture_output=True, text=True, timeout=90,
+            )
+            dur = _parse_duration(proc.stdout.strip() if proc.returncode == 0 else "")
+            if dur is not None:
+                self._durations[url] = dur
+                return dur
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return None
 
     # ---------------- Synchronous pipeline ----------------
 
