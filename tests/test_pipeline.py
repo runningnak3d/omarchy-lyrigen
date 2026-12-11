@@ -1,7 +1,7 @@
 import math
 
 from lyrigen.config import Config
-from lyrigen.engine import Word
+from lyrigen.engine import Word, _coverage_ok, _coverage_score
 from lyrigen.segment import insert_gap_lines, words_to_lines
 from lyrigen.align import align_to_text
 
@@ -11,6 +11,34 @@ def W(text, start, end, prob=0.9):
 
 
 CFG = Config()
+
+
+# ---------------- coverage checks ----------------
+
+def test_coverage_ok_full_song():
+    words = [W("a", 0.0, 1.0), W("b", 200.0, 205.0)]
+    assert _coverage_ok(words, 240.0)   # 205/240 = 85%
+
+
+def test_coverage_ok_rejects_stray_word():
+    # one stray VAD moment ("Thank you.") on a 4-minute track
+    words = [W("thank", 0.5, 0.7), W("you", 0.7, 1.0)]
+    assert not _coverage_ok(words, 240.0)   # 1/240
+
+
+def test_coverage_ok_trusts_short_clips():
+    words = [W("a", 0.0, 2.0)]
+    assert _coverage_ok(words, 9.0)
+
+
+def test_coverage_ok_no_words_fails():
+    assert not _coverage_ok([], 240.0)
+
+
+def test_coverage_score_monotonic():
+    short = [W("a", 0.0, 10.0)]
+    long_ = [W("a", 0.0, 10.0), W("b", 100.0, 200.0)]
+    assert _coverage_score(long_, 240.0) > _coverage_score(short, 240.0)
 
 
 # ---------------- words_to_lines ----------------

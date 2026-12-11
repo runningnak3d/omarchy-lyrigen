@@ -39,6 +39,42 @@ class EngineError(RuntimeError):
     pass
 
 
+def audio_duration(path: str) -> float:
+    """Container duration in seconds (no decode). 0.0 if unknown."""
+    try:
+        import av
+
+        with av.open(path) as container:
+            if container.duration is not None:
+                return float(container.duration) / av.time_base
+            return max(
+                (float(s.duration) for s in container.streams if s.duration is not None),
+                default=0.0,
+            )
+    except Exception:
+        return 0.0
+
+
+def _coverage_score(words: list[Word], duration: float) -> float:
+    """How much of the audio the words reach (end-of-last-word based)."""
+    if not words or duration <= 0:
+        return 0.0
+    return min(1.0, words[-1].end / duration)
+
+
+def _coverage_ok(words: list[Word], duration: float) -> bool:
+    """True when the transcription plausibly covers the file.
+
+    Short clips are trusted (no coverage expectation). Songs are expected
+    to reach at least 45% into the audio — the long-tail of karaoke songs
+    with big outros still lands above that; a VAD pass that heard only a
+    stray spoken moment lands far below it."""
+    if duration <= 90 or not words:
+        # <=90s: trust whatever came back (0 words handled by retry)
+        return bool(words) if duration > 0 else True
+    return _coverage_score(words, duration) >= 0.45
+
+
 class FasterWhisperEngine:
     """faster-whisper (CTranslate2) with word-level timestamps via DTW."""
 
@@ -59,6 +95,7 @@ class FasterWhisperEngine:
 
     def transcribe(self, audio_path: str, *, initial_prompt: str | None = None) -> list[Word]:
         model = self._get_model()
+        duration = audio_duration(audio_path)
         kwargs = dict(
             language=self.cfg.language,
             beam_size=self.cfg.beam_size,
@@ -86,12 +123,21 @@ class FasterWhisperEngine:
             return words
 
         # VAD first: it keeps hallucination out of speech and isolated
-        # vocals. But silero VAD is speech-trained — singing over a full
-        # mix often reads as non-speech. Retry without VAD when empty.
+        # vocals. But silero VAD is speech-trained — dense music mixes
+        # read as non-speech, so the VAD pass can come back empty OR
+        # catch only a stray spoken moment ("Thank you.") while dropping
+        # the entire song. Retry without VAD whenever the coverage is
+        # implausibly low, and keep whichever run heard more of the file.
         words = run(vad=True)
-        if not words:
-            print("[lyrigen] VAD found no speech (singing over mix?) — retrying without VAD")
-            words = run(vad=False)
+        if not _coverage_ok(words, duration):
+            heard = f"{words[-1].end:.1f}s" if words else "nothing"
+            print(
+                f"[lyrigen] VAD coverage too low ({heard} of {duration:.0f}s heard) "
+                "— retrying without VAD"
+            )
+            plain = run(vad=False)
+            if _coverage_score(plain, duration) >= _coverage_score(words, duration):
+                words = plain
         return words
 
 

@@ -10,6 +10,7 @@ CPU-bound; serialize, dedupe by cache key).
 
 from __future__ import annotations
 
+import shutil
 import threading
 import time
 from collections import deque
@@ -19,7 +20,7 @@ from pathlib import Path
 from lyrigen.acquire import AcquireError, resolve
 from lyrigen.cache import LyricsCache, cache_key
 from lyrigen.config import Config
-from lyrigen.engine import FasterWhisperEngine, Word, separate_vocals
+from lyrigen.engine import FasterWhisperEngine, Word, audio_duration, separate_vocals
 from lyrigen.lrc import format_lrc, plain_text_from_lrc
 from lyrigen.segment import insert_gap_lines, words_to_lines
 from lyrigen.align import align_to_text
@@ -72,11 +73,17 @@ class Baker:
 
     def bake(self, job: BakeJob, word_level: bool = True, cache_result: bool = True) -> BakeResult:
         started = time.time()
+        temp_dirs: list[Path] = []
         try:
-            audio = resolve(job.source, self.cfg)
+            audio, is_temp = resolve(job.source, self.cfg)
+            if is_temp:
+                temp_dirs.append(Path(audio).parent)
             if self.cfg.separate:
                 separated = separate_vocals(audio, self.cfg)
                 if separated:
+                    # demucs layout: <tmpdir>/htdemucs/<stem>/vocals.wav —
+                    # the temp root is three levels above the stem file
+                    temp_dirs.append(Path(separated).parents[2])
                     audio = separated
 
             # NOTE: no initial_prompt from known lyrics — priming makes
@@ -87,6 +94,19 @@ class Baker:
             if not words:
                 return BakeResult(job, False, error="no speech detected",
                                   seconds=time.time() - started)
+
+            # Coverage guard: a transcription that only heard a sliver of
+            # the song (VAD strays, decode hiccups) must NOT be cached as
+            # a ready LRC — it would stick forever. Fail instead so the
+            # next play retries.
+            duration = audio_duration(audio)
+            reached = max((w.end for w in words), default=0.0)
+            if duration > 90 and reached < max(30.0, 0.35 * duration):
+                return BakeResult(
+                    job, False,
+                    error=f"coverage too low: heard {reached:.0f}s of {duration:.0f}s",
+                    seconds=time.time() - started,
+                )
 
             lines = None
             if job.text:
@@ -117,6 +137,12 @@ class Baker:
         except (AcquireError, OSError, RuntimeError, ValueError) as exc:
             return BakeResult(job, False, error=str(exc),
                               seconds=time.time() - started)
+        finally:
+            # The downloaded audio is disposable: keep only the LRC.
+            # (User-provided local files are never touched — resolve()
+            # only marks its own downloads as temp.)
+            for td in temp_dirs:
+                shutil.rmtree(td, ignore_errors=True)
 
     def engine(self) -> FasterWhisperEngine:
         if self._engine is None:

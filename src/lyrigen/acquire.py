@@ -57,12 +57,13 @@ def is_url(source: str) -> bool:
     return source.startswith(("http://", "https://", "yt://")) or source.startswith("file://")
 
 
-def resolve(source: str, cfg: Config) -> str:
-    """Resolve a source to a local audio file path.
+def resolve(source: str, cfg: Config) -> tuple[str, bool]:
+    """Resolve a source to (local audio file path, is_temp_download).
 
-    - file paths pass through (existence checked)
-    - file:// URIs are decoded
-    - http(s) URLs download via yt-dlp (bestaudio) into a temp dir
+    - file paths pass through (existence checked) — never deleted
+    - file:// URIs are decoded — never deleted
+    - http(s) URLs download via yt-dlp (bestaudio) into a temp dir —
+      the caller owns the dir and should delete it when done
     """
     if source.startswith("file://"):
         source = urllib.parse.unquote(urllib.parse.urlparse(source).path)
@@ -70,7 +71,7 @@ def resolve(source: str, cfg: Config) -> str:
         path = Path(source).expanduser()
         if not path.exists():
             raise AcquireError(f"file not found: {source}")
-        return str(path)
+        return str(path), False
 
     if shutil.which(cfg.yt_dlp) is None:
         raise AcquireError(f"{cfg.yt_dlp} not found — needed for URL sources")
@@ -85,9 +86,11 @@ def resolve(source: str, cfg: Config) -> str:
         capture_output=True, text=True, timeout=600,
     )
     if proc.returncode != 0:
+        shutil.rmtree(outdir, ignore_errors=True)
         detail = (proc.stderr or proc.stdout or "").strip().splitlines()
         raise AcquireError("yt-dlp failed: " + (detail[-1] if detail else "unknown error"))
     files = [p for p in Path(outdir).iterdir() if p.is_file()]
     if not files:
+        shutil.rmtree(outdir, ignore_errors=True)
         raise AcquireError("yt-dlp produced no output file")
-    return str(files[0])
+    return str(files[0]), True
