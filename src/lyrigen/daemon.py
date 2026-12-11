@@ -293,9 +293,10 @@ class LyrigenHandler(BaseHTTPRequestHandler):
         if not tracks:
             self._send_json(400, {"error": "track_id(s) required"})
             return
-        # resolve metadata ONLY for bare ids we don't know — the UI
-        # passes full track objects, so queueing is instant
-        unknown = [t["id"] for t in tracks if not self.library.track(t["id"])]
+        # resolve ONLY bare ids with no metadata AND not in the library —
+        # the UI passes full track objects, so queueing is instant
+        unknown = [t["id"] for t in tracks
+                   if not t.get("title") and not self.library.track(t["id"])]
         if unknown:
             try:
                 for t in sources.resolve(self.cfg, unknown):
