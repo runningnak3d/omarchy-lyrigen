@@ -28,7 +28,7 @@
 # port = 8741
 
 # ---- Paths ----
-# cache_dir = "~/.cache/lyrigen"
+# cache_dir = "~/.local/state/lyrigen"
 # yt_dlp = "yt-dlp"
 # ffmpeg = "ffmpeg"
 

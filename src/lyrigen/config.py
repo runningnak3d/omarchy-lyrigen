@@ -13,7 +13,10 @@ from pathlib import Path
 
 CONFIG_DIR = Path.home() / ".config" / "lyrigen"
 CONFIG_FILE = CONFIG_DIR / "config.toml"
-DEFAULT_CACHE_DIR = Path.home() / ".cache" / "lyrigen"
+# Baked LRCs are expensive state (minutes of CPU per track), not
+# disposable cache — ~/.cache can be tmpfs or swept on reboot.
+DEFAULT_CACHE_DIR = Path.home() / ".local" / "state" / "lyrigen"
+LEGACY_CACHE_DIR = Path.home() / ".cache" / "lyrigen"
 DEFAULT_PORT = 8741
 
 

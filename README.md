@@ -18,7 +18,7 @@ audio file / URL / MPRIS ──▶ yt-dlp/ffmpeg ──▶ faster-whisper (word 
                                                      │
                                      enhanced LRC  [00:14.32]<00:14.32>Never <00:14.55>gonna…
                                                      │
-                                     disk cache  ~/.cache/lyrigen/<artist|title|album>.lrc
+                                     disk cache  ~/.local/state/lyrigen/<artist|title|album>.lrc
 ```
 
 - Music-aware guards: silero VAD skips instrumentals, `condition_on_previous_text=False`

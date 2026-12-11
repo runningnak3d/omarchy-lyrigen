@@ -3,9 +3,10 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
-from lyrigen.config import Config
+from lyrigen.config import Config, DEFAULT_CACHE_DIR
 from lyrigen.segment import Line
 from lyrigen.lrc import parse_lrc
 
@@ -23,6 +24,32 @@ class LyricsCache:
     def __init__(self, cfg: Config):
         self.dir = Path(cfg.cache_dir).expanduser()
         self.dir.mkdir(parents=True, exist_ok=True)
+        self._migrate_legacy()
+
+    def _migrate_legacy(self) -> None:
+        """One-time move from the old ~/.cache/lyrigen default: baked LRCs
+        are state, and ~/.cache is disposable by convention. Only runs
+        for the default location — custom cache_dir configs are left
+        strictly alone."""
+        from lyrigen.config import LEGACY_CACHE_DIR
+
+        if self.dir != DEFAULT_CACHE_DIR:
+            return
+        if not LEGACY_CACHE_DIR.is_dir() or LEGACY_CACHE_DIR == self.dir:
+            return
+        moved = 0
+        for f in LEGACY_CACHE_DIR.glob("*.lrc"):
+            dest = self.dir / f.name
+            if not dest.exists():
+                shutil.move(str(f), str(dest))
+                moved += 1
+        if moved:
+            print(f"[lyrigen] migrated {moved} LRCs: "
+                  f"{LEGACY_CACHE_DIR} -> {self.dir}")
+        try:
+            LEGACY_CACHE_DIR.rmdir()
+        except OSError:
+            pass
 
     def _path(self, key: str) -> Path:
         return self.dir / f"{key}.lrc"
