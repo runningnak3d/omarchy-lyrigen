@@ -64,7 +64,15 @@ def format_lrc(
             continue
         parts = [stamp]
         for w in line.words:
-            parts.append(f"<{_fmt_tag(w.start)}>{w.text} ")
+            if w.syllables:
+                # syllable-level: one tag per syllable, hyphenated the
+                # way lyric sheets write it (qua- li- ty)
+                last = len(w.syllables) - 1
+                for si, (chunk, s, e) in enumerate(w.syllables):
+                    hyphen = "-" if si < last else ""
+                    parts.append(f"<{_fmt_tag(s)}>{chunk}{hyphen} ")
+            else:
+                parts.append(f"<{_fmt_tag(w.start)}>{w.text} ")
         out.append("".join(parts).rstrip())
     return "\n".join(out) + "\n"
 

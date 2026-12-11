@@ -39,6 +39,9 @@ class Config:
     # Alignment of known text
     align_ratio_min: float = 0.45   # below this, keep whisper's own segmentation
 
+    # Karaoke granularity
+    syllable_level: bool = True     # per-syllable tags when char alignments exist
+
     # Server
     host: str = "127.0.0.1"
     port: int = DEFAULT_PORT

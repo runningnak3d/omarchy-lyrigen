@@ -24,6 +24,7 @@ import math
 from lyrigen.config import Config
 from lyrigen.engine import Word, _normalize
 from lyrigen.segment import Line, TimedWord
+from lyrigen.syllables import align_word_chars, timed_syllables
 
 
 def _is_real(value: float) -> bool:
@@ -77,7 +78,14 @@ def align_to_text(
             gi = offsets[li] + pos
             if gi in k_to_w:
                 w = words[k_to_w[gi]]
-                timed.append(TimedWord(wt, w.start, w.end))
+                syls = None
+                if cfg.syllable_level:
+                    # carry the whisper word's char timings onto the
+                    # canonical spelling, then split into timed syllables
+                    carried = align_word_chars(wt, w.chars)
+                    if carried:
+                        syls = timed_syllables(wt, carried, w.start, w.end)
+                timed.append(TimedWord(wt, w.start, w.end, syls))
             else:
                 timed.append(TimedWord(wt, math.nan, math.nan))
         _interpolate_nans(timed)

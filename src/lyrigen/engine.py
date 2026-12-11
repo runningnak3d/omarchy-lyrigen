@@ -25,6 +25,9 @@ class Word:
     start: float
     end: float
     probability: float
+    # per-character alignments [(char, start|None, end|None)] when the
+    # engine provides them (whisperx) — the basis for syllable timing
+    chars: list[tuple[str, float | None, float | None]] | None = None
 
     @property
     def norm(self) -> str:
@@ -207,14 +210,15 @@ class WhisperXEngine:
         )
         language = result.get("language") or "en"
 
-        # wav2vec2 forced alignment — the whole point of this engine
+        # wav2vec2 forced alignment — the whole point of this engine.
+        # Character alignments feed the syllable-level karaoke timing.
         try:
             align_model, metadata = whisperx.load_align_model(
                 language_code=language, device=self.cfg.device
             )
             result = whisperx.align(
                 result["segments"], align_model, metadata, audio,
-                self.cfg.device, return_char_alignments=False,
+                self.cfg.device, return_char_alignments=True,
             )
         except Exception as exc:  # noqa: BLE001 — alignment optional
             print(f"[lyrigen] whisperx alignment unavailable ({exc}) "
@@ -222,15 +226,40 @@ class WhisperXEngine:
 
         words: list[Word] = []
         for segment in result.get("segments", []):
+            # Char alignments arrive as one flat list per segment; group
+            # them into per-word lists split on the space records.
+            char_groups: list[list[tuple[str, float | None, float | None]]] = [[]]
+            for rec in segment.get("chars") or []:
+                ch = rec.get("char")
+                if ch is None:
+                    continue
+                if ch == " ":
+                    char_groups.append([])
+                else:
+                    char_groups[-1].append((ch, rec.get("start"), rec.get("end")))
+
             seg_words = segment.get("words")
             if seg_words:
+                gi = 0
                 for w in seg_words:
                     text = (w.get("word") or "").strip()
                     start, end = w.get("start"), w.get("end")
                     if not text or start is None or end is None:
                         continue
-                    words.append(Word(text, float(start), float(end),
-                                      float(w.get("score") or 0.9)))
+                    # pop groups until a non-empty one — the char stream
+                    # carries leading/trailing/double space records that
+                    # would otherwise desync word -> group by one
+                    chars = None
+                    while gi < len(char_groups):
+                        group = char_groups[gi]
+                        gi += 1
+                        if group:
+                            chars = group
+                            break
+                    words.append(Word(
+                        text, float(start), float(end),
+                        float(w.get("score") or 0.9), chars,
+                    ))
             elif segment.get("text", "").strip():
                 # No word list (alignment skipped): keep the segment as
                 # one span so the line builder still has material.

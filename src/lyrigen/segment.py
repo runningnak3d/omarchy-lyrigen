@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 
 from lyrigen.config import Config
 from lyrigen.engine import Word
+from lyrigen.syllables import timed_syllables
 
 
 @dataclass(slots=True)
@@ -20,6 +21,9 @@ class TimedWord:
     text: str
     start: float
     end: float
+    # [(syllable_text, start, end)] from character alignments — None or
+    # absent means word-level timing only
+    syllables: list[tuple[str, float, float]] | None = None
 
 
 @dataclass(slots=True)
@@ -76,7 +80,11 @@ def words_to_lines(words: list[Word], cfg: Config) -> list[Line]:
             time=group[0].start,
             end=group[-1].end,
             text=text,
-            words=[TimedWord(w.text, w.start, w.end) for w in group],
+            words=[TimedWord(
+                w.text, w.start, w.end,
+                timed_syllables(w.text, w.chars, w.start, w.end)
+                if cfg.syllable_level else None,
+            ) for w in group],
         ))
     return result
 
