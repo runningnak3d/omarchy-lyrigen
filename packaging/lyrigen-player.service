@@ -11,7 +11,9 @@ Type=simple
 # the bar's now-playing, lyrics and karaoke follow this player.
 # %t = $XDG_RUNTIME_DIR; the socket dir must exist before mpv starts.
 ExecStartPre=/bin/sh -c 'mkdir -p %t/lyrigen'
-ExecStart=/usr/bin/mpv --idle=yes --force-window=no --no-video \
+# --force-window=no: windowless while audio-only; a window appears only
+# when a video stream plays (the video toggle flips ytdl-format per load)
+ExecStart=/usr/bin/mpv --idle=yes --force-window=no \
     --ytdl-format=bestaudio/best \
     --keep-open=no --no-terminal --pause=no \
     --input-ipc-server=%t/lyrigen/mpv.sock

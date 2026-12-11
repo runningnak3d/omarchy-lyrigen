@@ -1,39 +1,63 @@
-"""Local HTTP daemon: the plugin's lyrics backend.
+"""Local HTTP daemon: the plugin's backend and the player's brain.
 
-Endpoints (all JSON unless noted):
-  GET  /api/lyrics?artist=&title=&album=   -> {status: ready|pending, lrc?}
-                                               404 {status: unknown}
-  POST /api/queue    {artist,title,album,fileUrl,transcriptText}
-                                          -> 202 {status: queued|pending|ready|full}
-  POST /api/transcribe {fileUrl, transcriptText?, isWordLevel?, format?}
-                                          -> 200 text/plain (Karadeo-shaped,
-                                             synchronous, no cache writes)
-  GET  /api/status                        -> queue/cache snapshot
-  GET  /api/health                        -> {ok: true}
+Playback & library (all JSON):
+  GET  /api/queue                      -> {current, context, tracks}
+  POST /api/queue {track_id|track_ids, play_now?}
+  POST /api/queue/station {station_id} -> start a station session
+  PATCH /api/queue {op: move|remove, position, new_position}
+  DELETE /api/queue                    -> clear
+  GET  /api/player                     -> {current, playing, video, queue_count}
+  POST /api/video {on}                 -> video toggle (next tracks)
+  GET  /api/stations[?category=]       -> station catalog (+categories)
+  POST /api/stations {id|url, title?}  -> manual station add
+  POST /api/stations/refresh           -> re-harvest the catalog (merges)
+  POST /api/stations/play {id}         -> resolve + play a station
+  GET  /api/playlists | POST {name}
+  GET  /api/playlists/<id>             -> {playlist, tracks}
+  PATCH /api/playlists/<id> {name?} | DELETE
+  POST /api/playlists/<id>/tracks {track_ids|track_id}
+  DELETE /api/playlists/<id>/tracks?position=
+  GET  /api/library?q=&favorites=     -> your tracks
+  GET  /api/track/<id>                 -> track + bake status
+  POST /api/track/<id>/favorite {value}
+
+Lyrics & search (unchanged behavior):
+  GET  /api/lyrics?artist=&title=&album=   -> {status, lrc} | 404
+  POST /api/queue-lyrics {artist, title, album, fileUrl, transcriptText} -> bake
+  POST /api/transcribe {fileUrl, ...}  -> Karadeo-shaped sync transcription
+  GET  /api/search?q= | /api/duration?url= | /api/status | /api/health
+  POST /api/play {url|query}           -> play through the library/player
 """
 
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
-from lyrigen.baker import Baker, BakeJob
+from lyrigen.baker import Baker, BakeJob, _parse_duration
 from lyrigen.cache import cache_key
 from lyrigen.config import Config
 from lyrigen.lrc import plain_text_from_lrc
+from lyrigen.library import Library
+from lyrigen.player import MpvPlayer
+from lyrigen import sources
 
-MAX_BODY = 2 * 1024 * 1024  # 2 MB of transcriptText is plenty
+MAX_BODY = 2 * 1024 * 1024
 
 
 class LyrigenHandler(BaseHTTPRequestHandler):
-    server_version = "lyrigen/0.1"
+    server_version = "lyrigen/0.2"
 
     # injected by serve():
     baker: Baker
     cfg: Config
+    library: Library
+    player: MpvPlayer
 
     # ---- plumbing ----
 
@@ -62,29 +86,78 @@ class LyrigenHandler(BaseHTTPRequestHandler):
             raise ValueError("bad body length")
         return json.loads(self.rfile.read(length).decode("utf-8"))
 
+    def _error(self, exc: Exception, what: str) -> None:
+        self._send_json(500, {"error": f"{what}: {str(exc)[:200]}"})
+
     # ---- routes ----
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path == "/api/health":
+        parts = [p for p in parsed.path.split("/") if p]  # ["api", ...]
+        try:
+            self._route_get(parsed, parts)
+        except Exception as exc:  # noqa: BLE001 — report, keep serving
+            self._error(exc, "GET " + parsed.path)
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        parts = [p for p in parsed.path.split("/") if p]
+        try:
+            data = self._read_json()
+        except (ValueError, json.JSONDecodeError) as exc:
+            self._send_json(400, {"error": f"bad request: {exc}"})
+            return
+        try:
+            self._route_post(parsed, parts, data)
+        except Exception as exc:  # noqa: BLE001
+            self._error(exc, "POST " + parsed.path)
+
+    def do_PATCH(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        parts = [p for p in parsed.path.split("/") if p]
+        try:
+            data = self._read_json()
+            self._route_patch(parsed, parts, data)
+        except Exception as exc:  # noqa: BLE001
+            self._error(exc, "PATCH " + parsed.path)
+
+    def do_DELETE(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        parts = [p for p in parsed.path.split("/") if p]
+        q = urllib.parse.parse_qs(parsed.query)
+        try:
+            self._route_delete(parsed, parts, q)
+        except Exception as exc:  # noqa: BLE001
+            self._error(exc, "DELETE " + parsed.path)
+
+    # ---------------- GET ----------------
+
+    def _route_get(self, parsed, parts) -> None:
+        route = "/".join(parts[1:]) if parts and parts[0] == "api" else ""
+        q = urllib.parse.parse_qs(parsed.query)
+        arg = lambda name: (q.get(name) or [""])[0]
+
+        if route == "health":
             self._send_json(200, {"ok": True})
-        elif parsed.path == "/api/status":
-            self._send_json(200, self.baker.snapshot())
-        elif parsed.path == "/api/search":
-            q = urllib.parse.parse_qs(parsed.query)
-            query = (q.get("q") or [""])[0].strip()
+        elif route == "status":
+            snap = self.baker.snapshot()
+            snap["stations"] = self.library.station_count()
+            snap["queue"] = len(self.library.queue())
+            self._send_json(200, snap)
+        elif route == "search":
+            query = arg("q").strip()
             if not query:
                 self._send_json(400, {"error": "q required"})
                 return
-            results = self.baker.search_media(query)
-            if not results:
-                self._send_json(404, {"error": "no results"})
-            else:
-                self._send_json(200, {"results": results})
-        elif parsed.path == "/api/duration":
-            q = urllib.parse.parse_qs(parsed.query)
-            url = (q.get("url") or [""])[0]
-            if not url or not url.startswith(("http://", "https://")):
+            results = sources.search(self.cfg, query, limit=8)
+            for r in results:   # library context for the UI
+                t = self.library.track(r["id"])
+                r["in_library"] = bool(t)
+                r["favorite"] = bool(t and t["favorite"])
+            self._send_json(200, {"results": results})
+        elif route == "duration":
+            url = arg("url")
+            if not url.startswith(("http://", "https://")):
                 self._send_json(400, {"error": "url required"})
                 return
             dur = self.baker.media_duration(url)
@@ -92,43 +165,349 @@ class LyrigenHandler(BaseHTTPRequestHandler):
                 self._send_json(404, {"error": "no duration"})
             else:
                 self._send_json(200, {"duration": dur})
-        elif parsed.path == "/api/lyrics":
-            q = urllib.parse.parse_qs(parsed.query)
-            artist = (q.get("artist") or [""])[0]
-            title = (q.get("title") or [""])[0]
-            album = (q.get("album") or [""])[0]
-            key = cache_key(artist, title, album)
+        elif route == "lyrics":
+            key = cache_key(arg("artist"), arg("title"), arg("album"))
             state = self.baker.status(key)
             if state == "ready":
-                self._send_json(200, {
-                    "status": "ready",
-                    "lrc": self.baker.cache.get(key),
-                })
+                self._send_json(200, {"status": "ready",
+                                      "lrc": self.baker.cache.get(key)})
             elif state == "pending":
                 self._send_json(200, {"status": "pending"})
             else:
                 self._send_json(404, {"status": "unknown"})
+        # ---- player ----
+        elif route == "queue":
+            tracks = self.library.queue_tracks()
+            current = self.player.current()
+            self._send_json(200, {
+                "current": current,
+                "context": self.library.fill_context(),
+                "tracks": tracks,
+            })
+        elif route == "player":
+            current = self.player.current()
+            playing = False
+            try:
+                if self.player.ensure():
+                    playing = not self.player.command(
+                        "get_property", "idle-active")
+            except Exception:  # noqa: BLE001
+                pass
+            self._send_json(200, {
+                "current": current,
+                "playing": playing,
+                "video": self.player.video_on(),
+                "queue_count": len(self.library.queue()),
+            })
+        elif route == "stations":
+            category = arg("category")
+            stations = self.library.stations(category) if category \
+                else self.library.stations()
+            self._send_json(200, {
+                "categories": self.library.station_categories(),
+                "stations": stations,
+            })
+        elif route == "playlists":
+            self._send_json(200, {"playlists": self.library.playlists()})
+        elif route.startswith("playlists/"):
+            pid = self._playlist_id(parts)
+            pl = self._playlist(pid)
+            if pl is None:
+                self._send_json(404, {"error": "no such playlist"})
+                return
+            self._send_json(200, {"playlist": pl,
+                                  "tracks": self.library.playlist_tracks(pid)})
+        elif route == "library":
+            self._send_json(200, {"tracks": self.library.library(
+                q=arg("q"),
+                favorites=arg("favorites") in ("1", "true"),
+            )})
+        elif route.startswith("track/"):
+            tid = parts[-1]
+            track = self.library.track(tid)
+            if not track:
+                self._send_json(404, {"error": "unknown track"})
+                return
+            track["bake"] = self.library.bake_for(tid)
+            self._send_json(200, {"track": track})
         else:
             self._send_json(404, {"error": "not found"})
 
-    def do_POST(self) -> None:
-        parsed = urllib.parse.urlparse(self.path)
-        try:
-            data = self._read_json()
-        except (ValueError, json.JSONDecodeError) as exc:
-            self._send_json(400, {"error": f"bad request: {exc}"})
-            return
+    # ---------------- POST ----------------
 
-        if parsed.path == "/api/queue":
-            self._handle_queue(data)
-        elif parsed.path == "/api/play":
+    def _route_post(self, parsed, parts, data: dict) -> None:
+        route = "/".join(parts[1:]) if parts and parts[0] == "api" else ""
+
+        if route == "queue":
+            self._post_queue(data)
+        elif route == "queue/station" or route == "stations/play":
+            self._post_station_play(data)
+        elif route == "queue-lyrics":
+            self._handle_queue(data)   # legacy: the panel's bake queue
+        elif route == "stations":
+            self._post_station_add(data)
+        elif route == "stations/refresh":
+            stations = sources.harvest_stations(self.cfg)
+            result = self.library.stations_merge(stations)
+            self._send_json(200, result)
+        elif route == "playlists":
+            name = str(data.get("name") or "").strip()
+            if not name:
+                self._send_json(400, {"error": "name required"})
+                return
+            pl = self.library.playlist_create(name)
+            if pl is None:
+                self._send_json(409, {"error": "playlist exists"})
+                return
+            self._send_json(200, {"playlist": pl})
+        elif route.startswith("playlists/") and parts[-1] == "tracks":
+            pid = self._playlist_id(parts)
+            ids = self._track_ids_from(data)
+            if not ids:
+                self._send_json(400, {"error": "track_id(s) required"})
+                return
+            self.library.playlist_add(pid, ids)
+            self._send_json(200, {"ok": True})
+        elif route.startswith("track/") and parts[-1] == "favorite":
+            tid = parts[-2]
+            value = bool(data.get("value", True))
+            self.library.set_favorite(tid, value)
+            self._send_json(200, {"ok": True, "favorite": value})
+        elif route == "video":
+            self.player.set_video(bool(data.get("on", True)))
+            self._send_json(200, {"ok": True,
+                                  "video": self.player.video_on()})
+        elif route == "play":
             self._handle_play(data)
-        elif parsed.path == "/api/transcribe":
+        elif route == "transcribe":
             self._handle_transcribe(data)
         else:
             self._send_json(404, {"error": "not found"})
 
+    def _post_queue(self, data: dict) -> None:
+        ids = self._track_ids_from(data)
+        if not ids:
+            self._send_json(400, {"error": "track_id(s) required"})
+            return
+        # resolve metadata for unknown tracks so the queue is complete
+        unknown = [i for i in ids if not self.library.track(i)]
+        if unknown:
+            try:
+                for t in sources.resolve(self.cfg, unknown):
+                    self.library.upsert_track(t)
+            except Exception as exc:  # noqa: BLE001 — queue anyway
+                print(f"[lyrigen] resolve failed for queue: {exc}")
+        tracks = self.library.tracks(ids)
+        if not tracks:
+            self._send_json(404, {"error": "could not resolve tracks"})
+            return
+        play_now = bool(data.get("play_now", False))
+        if play_now:
+            self.player.play_tracks(tracks, append=False)
+        else:
+            self.player.play_tracks(tracks, append=True)
+        self._send_json(200, {"ok": True, "queued": len(tracks),
+                              "play_now": play_now})
+
+    def _post_station_play(self, data: dict) -> None:
+        station_id = str(data.get("station_id") or data.get("id") or "").strip()
+        if not station_id:
+            self._send_json(400, {"error": "station_id required"})
+            return
+        station = next((s for s in self.library.stations()
+                        if s["id"] == station_id), None)
+        if station is None:
+            self._send_json(404, {"error": "unknown station"})
+            return
+        try:
+            tracks = sources.station_tracks(self.cfg, station_id)
+        except Exception as exc:  # noqa: BLE001
+            self._error(exc, "station resolve")
+            return
+        if not tracks:
+            self._send_json(404, {"error": "station resolved empty"})
+            return
+        for t in tracks:
+            self.library.upsert_track(t)
+        self.library.station_tracks_set(station_id, [t["id"] for t in tracks])
+        self.player.play_station(station, tracks)
+        self._send_json(200, {"ok": True, "queued": len(tracks),
+                              "station": station["title"]})
+
+    def _post_station_add(self, data: dict) -> None:
+        ident = str(data.get("id") or data.get("url") or "").strip()
+        m = re.search(r"list=([A-Za-z0-9_-]+)", ident)
+        station_id = m.group(1) if m else ident
+        if not station_id:
+            self._send_json(400, {"error": "id or url required"})
+            return
+        title = str(data.get("title") or "").strip()
+        if not title:
+            # resolve the playlist's own title via metadata
+            try:
+                proc = subprocess.run(
+                    [self.cfg.yt_dlp, "--flat-playlist", "--skip-download",
+                     "--playlist-items", "0", "--no-warnings", "-q",
+                     "--print", "%(playlist_title)s",
+                     f"https://www.youtube.com/playlist?list={station_id}"],
+                    capture_output=True, text=True, timeout=90,
+                )
+                title = proc.stdout.strip() or station_id
+            except Exception:  # noqa: BLE001
+                title = station_id
+        self.library.station_add({"id": station_id, "title": title})
+        self._send_json(200, {"ok": True, "id": station_id, "title": title})
+
+    # ---------------- PATCH / DELETE ----------------
+
+    def _route_patch(self, parsed, parts, data: dict) -> None:
+        route = "/".join(parts[1:]) if parts and parts[0] == "api" else ""
+        if route == "queue":
+            op = str(data.get("op") or "")
+            position = data.get("position")
+            if not isinstance(position, int):
+                self._send_json(400, {"error": "position required"})
+                return
+            if op == "remove":
+                self.player.queue_remove(position)
+            elif op == "move":
+                new_position = data.get("new_position")
+                if not isinstance(new_position, int):
+                    self._send_json(400, {"error": "new_position required"})
+                    return
+                self.player.queue_move(position, new_position)
+            else:
+                self._send_json(400, {"error": "op must be move|remove"})
+                return
+            self._send_json(200, {"ok": True})
+        elif route.startswith("playlists/"):
+            pid = self._playlist_id(parts)
+            name = data.get("name")
+            if name:
+                ok = self.library.playlist_rename(pid, str(name))
+                self._send_json(200 if ok else 409, {"ok": ok})
+            else:
+                self._send_json(400, {"error": "name required"})
+        else:
+            self._send_json(404, {"error": "not found"})
+
+    def _route_delete(self, parsed, parts, q) -> None:
+        route = "/".join(parts[1:]) if parts and parts[0] == "api" else ""
+        if route == "queue":
+            self.player.queue_clear()
+            self._send_json(200, {"ok": True})
+        elif route.startswith("playlists/") and parts[-1] == "tracks":
+            pid = self._playlist_id(parts)
+            pos = (q.get("position") or ["-1"])[0]
+            try:
+                position = int(pos)
+            except ValueError:
+                position = -1
+            if position < 0:
+                self._send_json(400, {"error": "position required"})
+                return
+            self.library.playlist_remove(pid, position)
+            self._send_json(200, {"ok": True})
+        elif route.startswith("playlists/"):
+            pid = self._playlist_id(parts)
+            self.library.playlist_delete(pid)
+            self._send_json(200, {"ok": True})
+        else:
+            self._send_json(404, {"error": "not found"})
+
+    # ---------------- helpers ----------------
+
+    def _playlist_id(self, parts) -> int:
+        # parts = api, playlists, <id> [, tracks]
+        try:
+            return int(parts[2])
+        except (IndexError, ValueError):
+            return -1
+
+    def _playlist(self, pid: int) -> dict | None:
+        for pl in self.library.playlists():
+            if pl["id"] == pid:
+                return pl
+        return None
+
+    def _track_ids_from(self, data: dict) -> list[str]:
+        if isinstance(data.get("track_ids"), list):
+            return [str(t) for t in data["track_ids"] if str(t).strip()]
+        if data.get("track_id"):
+            return [str(data["track_id"])]
+        return []
+
+    # ---------------- playback ----------------
+
+    def _handle_play(self, data: dict) -> None:
+        """Play by url/query/track_id through the library. Routing honors
+        cfg.player: mpv (built-in player) -> browser (Marionette
+        tab-reuse) -> new-tab (caller xdg-opens)."""
+        url = str(data.get("url") or "")
+        query = str(data.get("query") or "")
+        track_id = str(data.get("track_id") or "")
+        title = str(data.get("title") or "")
+        artist = str(data.get("artist") or "")
+
+        tracks: list[dict] = []
+        if track_id:
+            known = self.library.track(track_id)
+            tracks = [known] if known else []
+            if not tracks:
+                resolved = sources.resolve(self.cfg, [track_id])
+                tracks = resolved
+        elif query:
+            results = sources.search(self.cfg, query, limit=1)
+            tracks = results[:1]
+        elif url:
+            m = re.search(r"[?&]v=([A-Za-z0-9_-]{6,})", url)
+            if m:
+                resolved = sources.resolve(self.cfg, [m.group(1)])
+                tracks = resolved
+            if not tracks and title:
+                tracks = [{"id": m.group(1) if m else "", "title": title,
+                           "artist": artist}]
+        if not tracks:
+            self._send_json(404, {"error": "could not resolve a track"})
+            return
+
+        if self.cfg.player == "mpv":
+            try:
+                # starting the player pauses other MPRIS players — new
+                # music means the old music stops
+                try:
+                    subprocess.run(
+                        ["playerctl", "-a", "pause"],
+                        capture_output=True, timeout=5,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                self.player.play_tracks(tracks)
+                self._send_json(200, {"ok": True, "method": "player",
+                                      "title": tracks[0].get("title", "")})
+                return
+            except Exception as exc:  # noqa: BLE001 — fall through
+                print(f"[lyrigen] mpv player failed ({exc}) — trying browser")
+
+        from lyrigen import browser
+
+        play_url = url or f"https://www.youtube.com/watch?v={tracks[0]['id']}"
+        try:
+            previous = browser.navigate_tab(play_url)
+            if previous is not None:
+                self._send_json(200, {"ok": True, "method": "tab",
+                                      "previous": previous})
+                return
+            self._send_json(200, {"ok": True, "method": "new-tab"})
+        except Exception as exc:  # noqa: BLE001 — marionette down/broken
+            self._send_json(200, {"ok": True, "method": "new-tab",
+                                  "reason": str(exc)[:150]})
+
+    # ---------------- legacy lyrics handlers (unchanged behavior) ----
+
     def _handle_queue(self, data: dict) -> None:
+        """The panel's bake queue (kept under /api/queue-lyrics so it
+        doesn't collide with the player queue)."""
         artist = str(data.get("artist") or "")
         title = str(data.get("title") or "")
         album = str(data.get("album") or "")
@@ -154,56 +533,6 @@ class LyrigenHandler(BaseHTTPRequestHandler):
         state = self.baker.enqueue(job)
         code = 202 if state == "queued" else 200
         self._send_json(code, {"status": state})
-
-    def _handle_play(self, data: dict) -> None:
-        """Play a URL. Routing order honors cfg.player:
-        mpv (built-in player, no browser/account) -> browser (Marionette
-        tab-reuse) -> new-tab (caller xdg-opens)."""
-        url = str(data.get("url") or "")
-        title = str(data.get("title") or "")
-        artist = str(data.get("artist") or "")
-        if not url.startswith(("http://", "https://")):
-            self._send_json(400, {"error": "url required"})
-            return
-
-        if self.cfg.player == "mpv":
-            try:
-                # starting the built-in player pauses whatever else is
-                # playing — new music means the old music stops
-                try:
-                    subprocess.run(
-                        ["playerctl", "-a", "pause"],
-                        capture_output=True, timeout=5,
-                    )
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
-                self.get_player().play(url, title=title, artist=artist)
-                self._send_json(200, {"ok": True, "method": "player"})
-                return
-            except Exception as exc:  # noqa: BLE001 — fall through
-                print(f"[lyrigen] mpv player failed ({exc}) — trying browser")
-
-        from lyrigen import browser
-
-        try:
-            previous = browser.navigate_tab(url)
-            if previous is not None:
-                self._send_json(200, {"ok": True, "method": "tab",
-                                      "previous": previous})
-                return
-            self._send_json(200, {"ok": True, "method": "new-tab"})
-        except Exception as exc:  # noqa: BLE001 — marionette down/broken
-            self._send_json(200, {"ok": True, "method": "new-tab",
-                                  "reason": str(exc)[:150]})
-
-    _player = None
-
-    def get_player(self):
-        if self._player is None:
-            from lyrigen.player import MpvPlayer
-
-            self._player = MpvPlayer(self.cfg)
-        return self._player
 
     def _handle_transcribe(self, data: dict) -> None:
         file_url = str(data.get("fileUrl") or "")
@@ -233,15 +562,32 @@ class LyrigenHandler(BaseHTTPRequestHandler):
 
 def serve(cfg: Config) -> None:
     baker = Baker(cfg)
+    library = Library(cfg)
+    # one-time flat-file era migration
+    played = Path(cfg.cache_dir).parent / "lyrigen" / "played.json"
+    library.migrate_flat_files(played)
+    if played.exists():
+        played.unlink()
+    player = MpvPlayer(cfg, library)
+    # seed the station catalog on first run
+    if library.station_count() == 0:
+        try:
+            stations = sources.harvest_stations(cfg)
+            print(f"[lyrigen] harvested {library.stations_merge(stations)}")
+        except Exception as exc:  # noqa: BLE001 — catalog is optional
+            print(f"[lyrigen] station harvest failed: {exc}")
 
     class Handler(LyrigenHandler):
         pass
 
     Handler.baker = baker
     Handler.cfg = cfg
+    Handler.library = library
+    Handler.player = player
     httpd = ThreadingHTTPServer((cfg.host, cfg.port), Handler)
     print(f"[lyrigen] listening on http://{cfg.host}:{cfg.port} "
-          f"(model={cfg.model} cache={cfg.cache_dir})")
+          f"(model={cfg.model} cache={cfg.cache_dir} "
+          f"stations={library.station_count()})")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

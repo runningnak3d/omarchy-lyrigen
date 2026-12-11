@@ -1,0 +1,282 @@
+"""YouTube data sources — all yt-dlp, all unauthenticated.
+
+- search (proven, in production)
+- resolve(ids): metadata for video ids, batched
+- station_tracks(id): flat-list a curated RDCLAK/RDCLQ station
+- channel_tracks(handle): a channel's uploads
+- harvest_stations(): scrape the curated station catalog from
+  youtube.com/music's initial HTML (ytInitialData) — hundreds of real
+  server-side mood/genre/decade playlists, refreshable anytime
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import urllib.request
+
+from lyrigen.config import Config
+
+_MUSIC_PAGE = "https://www.youtube.com/music"
+_UA = ("Mozilla/5.0 (X11; Linux x86_64; rv:137.0) Gecko/20100101 "
+       "Firefox/137.0")
+
+
+class SourceError(RuntimeError):
+    pass
+
+
+def _ytdl(cfg: Config, args: list[str], timeout: int = 120) -> str:
+    proc = subprocess.run(
+        [cfg.yt_dlp, *args], capture_output=True, text=True, timeout=timeout
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or "").strip().splitlines()
+        raise SourceError(detail[-1] if detail else "yt-dlp failed")
+    return proc.stdout
+
+
+def _parse_tab_line(line: str) -> dict | None:
+    parts = line.split("\t")
+    if not parts or not parts[0].strip():
+        return None
+    out = {"id": parts[0].strip()}
+    if len(parts) > 1:
+        out["title"] = parts[1].strip()
+    if len(parts) > 2 and parts[2].strip().isdigit():
+        out["duration_s"] = float(parts[2].strip())
+    return out
+
+
+def split_artist(title: str) -> tuple[str, str]:
+    """'Rick Astley - Never Gonna Give You Up' -> (artist, title)."""
+    if " - " in title:
+        artist, _, rest = title.partition(" - ")
+        return artist.strip(), rest.strip()
+    return "", title
+
+
+def search(cfg: Config, query: str, limit: int = 8) -> list[dict]:
+    out = _ytdl(cfg, [
+        f"ytsearch{limit}:{query}", "--skip-download", "--no-playlist",
+        "--no-warnings", "-q",
+        "--print", "%(id)s\t%(title)s\t%(duration)s",
+    ])
+    results = []
+    for line in out.splitlines():
+        d = _parse_tab_line(line)
+        if d:
+            artist, title = split_artist(d.get("title") or "")
+            d["artist"], d["title"] = artist, title or d.get("title", "")
+            results.append(d)
+    return results
+
+
+def resolve(cfg: Config, ids: list[str]) -> list[dict]:
+    """Batch metadata for video ids (title, channel, duration, thumbnail)."""
+    ids = [i for i in ids if i.strip()][:50]
+    if not ids:
+        return []
+    urls = [f"https://www.youtube.com/watch?v={i}" for i in ids]
+    out = _ytdl(cfg, [
+        "--skip-download", "--no-playlist", "--no-warnings", "-q",
+        "--print", "%(id)s\t%(title)s\t%(channel)s\t%(duration)s\t%(thumbnail)s",
+        *urls,
+    ])
+    by_id = {}
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 5 and parts[0].strip():
+            vid = parts[0].strip()
+            artist, title = split_artist(parts[1].strip())
+            by_id[vid] = {
+                "id": vid, "title": title, "artist": artist,
+                "channel": parts[2].strip(),
+                "duration_s": float(parts[3]) if parts[3].strip().isdigit() else None,
+                "thumbnail": parts[4].strip(),
+            }
+    return [by_id[i] for i in ids if i in by_id]
+
+
+def station_tracks(cfg: Config, station_id: str) -> list[dict]:
+    """Flat-list a curated station playlist (RDCLAK/RDCLQ...) into
+    track dicts (id, title, artist, duration)."""
+    out = _ytdl(cfg, [
+        "--flat-playlist", "--skip-download", "--no-warnings", "-q",
+        "--print", "%(id)s\t%(title)s\t%(duration)s",
+        f"https://www.youtube.com/playlist?list={station_id}",
+    ], timeout=180)
+    tracks = []
+    for line in out.splitlines():
+        d = _parse_tab_line(line)
+        if d:
+            artist, title = split_artist(d.get("title") or "")
+            d["artist"], d["title"] = artist, title or d.get("title", "")
+            tracks.append(d)
+    return tracks
+
+
+def channel_tracks(cfg: Config, handle: str) -> list[dict]:
+    url = handle if handle.startswith("http") else f"https://www.youtube.com/{handle}"
+    out = _ytdl(cfg, [
+        "--flat-playlist", "--skip-download", "--no-warnings", "-q",
+        "--print", "%(id)s\t%(title)s\t%(duration)s",
+        f"{url}/videos",
+    ], timeout=180)
+    tracks = []
+    for line in out.splitlines():
+        d = _parse_tab_line(line)
+        if d:
+            artist, title = split_artist(d.get("title") or "")
+            d["artist"], d["title"] = artist, title or d.get("title", "")
+            tracks.append(d)
+    return tracks
+
+
+# ---------------- station catalog harvest ----------------
+
+def harvest_stations(cfg: Config) -> list[dict]:
+    """Scrape the curated station catalog from youtube.com/music.
+
+    The page ships ytInitialData with the front-page station grid
+    (rotates seasonally — merges accumulate over time). Categories are
+    derived from titles (the initial data has no section headers).
+    """
+    html = _fetch_music_page()
+    data = _extract_yt_initial_data(html)
+    if data is None:
+        raise SourceError("could not parse ytInitialData from /music")
+    stations = _walk_stations(data)
+    for s in stations:
+        s["category"] = _categorize(s.get("title") or "")
+    # de-dup, keep the first sighting (order = page order = curated)
+    seen: set[str] = set()
+    out = []
+    for s in stations:
+        if s["id"] not in seen:
+            seen.add(s["id"])
+            out.append(s)
+    return out
+
+
+def _fetch_music_page() -> str:
+    req = urllib.request.Request(_MUSIC_PAGE, headers={"User-Agent": _UA})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def _extract_yt_initial_data(html: str) -> dict | None:
+    m = re.search(r"ytInitialData\s*=\s*(\{.+?\});", html, re.DOTALL)
+    if not m:
+        return None
+    try:
+        return json.loads(m.group(1))
+    except ValueError:
+        return None
+
+
+def _walk_stations(node) -> list[dict]:
+    """The /music grid is flat (no section headers in the initial data);
+    categories come from _categorize()."""
+    out: list[dict] = []
+    if isinstance(node, dict):
+        station = _station_from_node(node)
+        if station:
+            out.append(station)
+        for value in node.values():
+            out += _walk_stations(value)
+    elif isinstance(node, list):
+        for item in node:
+            out += _walk_stations(item)
+    return out
+
+
+def _categorize(title: str) -> str:
+    t = title.lower()
+    if any(k in t for k in ("christmas", "holiday", "halloween", "summer",
+                            "season", "cuffin")):
+        return "Seasonal"
+    if re.search(r"'?\d0s", t):
+        return "Decades"
+    if any(k in t for k in ("workout", "pump", "energize", "party",
+                            "dance pop")):
+        return "Energy"
+    if any(k in t for k in ("lofi", "relax", "focus", "sleep", "low key",
+                            "cozy", "chill", "evening")):
+        return "Chill"
+    if any(k in t for k in ("hits", "chart", "today", "released", "now",
+                            "hotlist", "short list", "internet")):
+        return "Today"
+    if any(k in t for k in ("rock", "metal", "punk")):
+        return "Rock"
+    if any(k in t for k in ("hip hop", "hip-hop", "rap", "trap", "crunk",
+                            "gangsta")):
+        return "Hip-Hop"
+    if any(k in t for k in ("r&b", "soul", "motown", "funk")):
+        return "R&B / Soul"
+    if any(k in t for k in ("country", "bluegrass")):
+        return "Country"
+    if any(k in t for k in ("latin", "reggaeton", "urbano", "música")):
+        return "Latin"
+    if any(k in t for k in ("indie", "pop")):
+        return "Pop / Indie"
+    if any(k in t for k in ("jazz", "piano")):
+        return "Jazz"
+    return "More"
+
+
+def _station_from_node(node: dict) -> dict | None:
+    """Modern lockupViewModel station cards (the /music grid)."""
+    lockup = node.get("lockupViewModel")
+    if isinstance(lockup, dict):
+        pid = str(lockup.get("contentId") or "").strip()
+        if pid.startswith("RD"):
+            md = (lockup.get("metadata") or {}).get("lockupMetadataViewModel") or {}
+            title = str((md.get("title") or {}).get("content") or "").strip()
+            return {
+                "id": pid,
+                "title": title or pid,
+                "thumbnail": _lockup_thumb(lockup),
+                "track_count": _lockup_song_count(lockup),
+            }
+    return None
+
+
+def _lockup_thumb(lockup: dict) -> str:
+    content_image = (lockup.get("contentImage") or {}).get(
+        "collectionThumbnailViewModel") or {}
+    primary = content_image.get("primaryThumbnail") or {}
+    thumb_vm = primary.get("thumbnailViewModel") or {}
+    image = (thumb_vm.get("image") or {}).get("sources") or []
+    best, best_w = "", 0
+    for s in image:
+        if not isinstance(s, dict):
+            continue
+        w = s.get("width") or 0
+        if 100 <= w <= 400 and w > best_w:   # grid-sized
+            best, best_w = str(s.get("url") or ""), w
+    if not best and image:
+        first = image[0] if isinstance(image[0], dict) else {}
+        best = str(first.get("url") or "")
+    return best
+
+
+def _lockup_song_count(lockup: dict) -> int | None:
+    content_image = (lockup.get("contentImage") or {}).get(
+        "collectionThumbnailViewModel") or {}
+    primary = content_image.get("primaryThumbnail") or {}
+    thumb_vm = primary.get("thumbnailViewModel") or {}
+    overlays = thumb_vm.get("overlays") or []
+    for o in overlays:
+        badges = ((o or {}).get("thumbnailOverlayBadgeViewModel") or {}) \
+            .get("thumbnailBadges") or []
+        for b in badges:
+            text = str(((b or {}).get("thumbnailBadgeViewModel") or {})
+                       .get("text") or "")
+            m = re.match(r"(\d+)\s+songs?", text)
+            if m:
+                return int(m.group(1))
+    return None
+
+
