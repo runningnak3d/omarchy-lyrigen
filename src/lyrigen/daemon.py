@@ -69,6 +69,17 @@ class LyrigenHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True})
         elif parsed.path == "/api/status":
             self._send_json(200, self.baker.snapshot())
+        elif parsed.path == "/api/search":
+            q = urllib.parse.parse_qs(parsed.query)
+            query = (q.get("q") or [""])[0].strip()
+            if not query:
+                self._send_json(400, {"error": "q required"})
+                return
+            results = self.baker.search_media(query)
+            if not results:
+                self._send_json(404, {"error": "no results"})
+            else:
+                self._send_json(200, {"results": results})
         elif parsed.path == "/api/duration":
             q = urllib.parse.parse_qs(parsed.query)
             url = (q.get("url") or [""])[0]

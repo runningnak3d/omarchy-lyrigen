@@ -93,6 +93,29 @@ class Baker:
         self.on_result: list = []   # callbacks(BakeResult), run in worker
         self._durations: dict[str, float] = {}   # url -> seconds
 
+    def search_media(self, query: str, limit: int = 3) -> list[dict]:
+        """YouTube search via yt-dlp metadata (no download).
+        For the panel's search box: type a song, play it in the browser."""
+        try:
+            proc = subprocess.run(
+                [self.cfg.yt_dlp, f"ytsearch{limit}:{query}",
+                 "--skip-download", "--no-playlist", "--no-warnings", "-q",
+                 "--print", "%(id)s\t%(title)s\t%(duration_string)s"],
+                capture_output=True, text=True, timeout=90,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        out: list[dict] = []
+        for line in (proc.stdout or "").splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2 and parts[0].strip():
+                out.append({
+                    "id": parts[0].strip(),
+                    "title": parts[1].strip(),
+                    "duration": parts[2].strip() if len(parts) > 2 else "",
+                })
+        return out
+
     def media_duration(self, url: str) -> float | None:
         """Media duration via yt-dlp metadata (no download), cached.
         For the panels: Firefox withholds mpris:length while playing."""
