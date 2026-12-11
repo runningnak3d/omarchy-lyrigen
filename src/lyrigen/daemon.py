@@ -197,6 +197,7 @@ class LyrigenHandler(BaseHTTPRequestHandler):
                 "current": current,
                 "playing": playing,
                 "video": self.player.video_on(),
+                "volume": self.player.volume(),
                 "queue_count": len(self.library.queue()),
             })
         elif route == "stations":
@@ -277,6 +278,9 @@ class LyrigenHandler(BaseHTTPRequestHandler):
             self.player.set_video(bool(data.get("on", True)))
             self._send_json(200, {"ok": True,
                                   "video": self.player.video_on()})
+        elif route == "volume":
+            level = self.player.set_volume(float(data.get("level", 50)))
+            self._send_json(200, {"ok": level >= 0, "volume": level})
         elif route == "play":
             self._handle_play(data)
         elif route == "transcribe":

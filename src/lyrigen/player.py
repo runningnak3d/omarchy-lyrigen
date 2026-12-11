@@ -325,6 +325,24 @@ class MpvPlayer:
     def video_on(self) -> bool:
         return self.library.get_meta("video_mode", "0") == "1"
 
+    def volume(self) -> float:
+        try:
+            if self.ensure():
+                return float(self.command("get_property", "volume") or 100)
+        except PlayerError:
+            pass
+        return -1
+
+    def set_volume(self, level: float) -> float:
+        level = max(0.0, min(100.0, level))
+        try:
+            if self.ensure():
+                self.command("set_property", "volume", level)
+                return level
+        except PlayerError:
+            pass
+        return -1
+
     def _set_video_format(self) -> None:
         fmt = self.video_on() and _VIDEO_FMT or _AUDIO_FMT
         try:
