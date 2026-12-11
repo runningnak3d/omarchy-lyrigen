@@ -120,6 +120,8 @@ class LyrigenHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/queue":
             self._handle_queue(data)
+        elif parsed.path == "/api/play":
+            self._handle_play(data)
         elif parsed.path == "/api/transcribe":
             self._handle_transcribe(data)
         else:
@@ -151,6 +153,28 @@ class LyrigenHandler(BaseHTTPRequestHandler):
         state = self.baker.enqueue(job)
         code = 202 if state == "queued" else 200
         self._send_json(code, {"status": state})
+
+    def _handle_play(self, data: dict) -> None:
+        """Load a URL in the user's browser: the EXISTING YouTube tab via
+        Marionette when possible (Firefox must run with --marionette),
+        else the caller opens a new tab."""
+        url = str(data.get("url") or "")
+        if not url.startswith(("http://", "https://")):
+            self._send_json(400, {"error": "url required"})
+            return
+        from lyrigen import browser
+
+        try:
+            previous = browser.navigate_tab(url)
+            if previous is not None:
+                self._send_json(200, {"ok": True, "method": "tab",
+                                      "previous": previous})
+                return
+            # Marionette is up but there's no YouTube tab to reuse
+            self._send_json(200, {"ok": True, "method": "new-tab"})
+        except Exception as exc:  # noqa: BLE001 — marionette down/broken
+            self._send_json(200, {"ok": True, "method": "new-tab",
+                                  "reason": str(exc)[:150]})
 
     def _handle_transcribe(self, data: dict) -> None:
         file_url = str(data.get("fileUrl") or "")
