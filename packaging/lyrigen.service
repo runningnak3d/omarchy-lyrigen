@@ -1,0 +1,17 @@
+[Unit]
+Description=Lyrigen — local word-level lyrics service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/Work/lyrigen/.venv/bin/lyrigen serve
+Restart=on-failure
+RestartSec=3
+# Whisper bakes are CPU sponges: keep the desktop snappy while they run.
+Nice=10
+CPUSchedulingPolicy=batch
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=default.target

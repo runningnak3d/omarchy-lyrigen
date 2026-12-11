@@ -1,0 +1,201 @@
+"""Baker: the full pipeline orchestration + background job queue.
+
+bake(artist, title, album, source, text) ->
+    acquire audio -> (optional) separate vocals -> whisper word timings
+    -> align known text if given, else segment -> enhanced LRC -> cache.
+
+The daemon wraps this with a one-worker queue (transcription is
+CPU-bound; serialize, dedupe by cache key).
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from lyrigen.acquire import AcquireError, resolve
+from lyrigen.cache import LyricsCache, cache_key
+from lyrigen.config import Config
+from lyrigen.engine import FasterWhisperEngine, Word, separate_vocals
+from lyrigen.lrc import format_lrc, plain_text_from_lrc
+from lyrigen.segment import insert_gap_lines, words_to_lines
+from lyrigen.align import align_to_text
+
+
+@dataclass
+class BakeJob:
+    key: str
+    artist: str = ""
+    title: str = ""
+    album: str = ""
+    source: str = ""              # file path / URL
+    text: str | None = None       # known lyrics for forced alignment
+
+    @property
+    def label(self) -> str:
+        return self.title or self.key
+
+
+@dataclass
+class BakeResult:
+    job: BakeJob
+    ok: bool
+    lrc: str = ""
+    error: str = ""
+    seconds: float = 0.0
+    word_count: int = 0
+
+
+@dataclass
+class _QueueState:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    pending: deque[BakeJob] = field(default_factory=deque)
+    queued_keys: set[str] = field(default_factory=set)
+    running: BakeJob | None = None
+    done_keys: set[str] = field(default_factory=set)   # since daemon start
+    last_error: dict[str, str] = field(default_factory=dict)
+
+
+class Baker:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.cache = LyricsCache(cfg)
+        self._engine: FasterWhisperEngine | None = None
+        self.state = _QueueState()
+        self._worker: threading.Thread | None = None
+        self.on_result: list = []   # callbacks(BakeResult), run in worker
+
+    # ---------------- Synchronous pipeline ----------------
+
+    def bake(self, job: BakeJob, word_level: bool = True, cache_result: bool = True) -> BakeResult:
+        started = time.time()
+        try:
+            audio = resolve(job.source, self.cfg)
+            if self.cfg.separate:
+                separated = separate_vocals(audio, self.cfg)
+                if separated:
+                    audio = separated
+
+            # NOTE: no initial_prompt from known lyrics — priming makes
+            # whisper absorb the prompt words and skip transcribing them,
+            # which breaks alignment far worse than it helps. The token
+            # aligner handles missing/mismatched words on its own.
+            words = self.engine().transcribe(audio)
+            if not words:
+                return BakeResult(job, False, error="no speech detected",
+                                  seconds=time.time() - started)
+
+            lines = None
+            if job.text:
+                text_lines = [
+                    ln for ln in (job.text or "").splitlines() if ln.strip()
+                ]
+                lines = align_to_text(words, text_lines, self.cfg)
+            if lines is None:
+                lines = words_to_lines(words, self.cfg)
+            lines = insert_gap_lines(lines, self.cfg)
+
+            length = max((w.end for w in words), default=0.0)
+            lrc = format_lrc(
+                lines,
+                title=job.title,
+                artist=job.artist,
+                album=job.album,
+                length=length,
+                word_level=word_level,
+            )
+            if cache_result:
+                self.cache.put(job.key, lrc)
+            return BakeResult(
+                job, True, lrc=lrc,
+                seconds=time.time() - started,
+                word_count=len(words),
+            )
+        except (AcquireError, OSError, RuntimeError, ValueError) as exc:
+            return BakeResult(job, False, error=str(exc),
+                              seconds=time.time() - started)
+
+    def engine(self) -> FasterWhisperEngine:
+        if self._engine is None:
+            self._engine = FasterWhisperEngine(self.cfg)
+        return self._engine
+
+    # ---------------- Background queue ----------------
+
+    def enqueue(self, job: BakeJob) -> str:
+        """Returns: 'ready' | 'queued' | 'pending' | 'full'."""
+        if self.cache.has(job.key):
+            return "ready"
+        with self.state.lock:
+            if job.key in self.state.queued_keys:
+                return "pending"
+            if self.state.running and self.state.running.key == job.key:
+                return "pending"
+            if len(self.state.pending) >= self.cfg.max_queue:
+                return "full"
+            self.state.pending.append(job)
+            self.state.queued_keys.add(job.key)
+        self._ensure_worker()
+        return "queued"
+
+    def status(self, key: str) -> str:
+        """'ready' | 'pending' | 'unknown'."""
+        if self.cache.has(key):
+            return "ready"
+        with self.state.lock:
+            if (key in self.state.queued_keys
+                    or (self.state.running and self.state.running.key == key)):
+                return "pending"
+        return "unknown"
+
+    def snapshot(self) -> dict:
+        with self.state.lock:
+            return {
+                "running": self.state.running.label if self.state.running else None,
+                "queued": [j.label for j in self.state.pending],
+                "cached": len(self.cache.all_keys()),
+                "last_error": dict(self.state.last_error),
+            }
+
+    def _ensure_worker(self) -> None:
+        with self.state.lock:
+            if self._worker is not None and self._worker.is_alive():
+                return
+            self._worker = threading.Thread(
+                target=self._work, name="lyrigen-worker", daemon=True
+            )
+            self._worker.start()
+
+    def _work(self) -> None:
+        while True:
+            with self.state.lock:
+                self.state.running = (
+                    self.state.pending.popleft()
+                    if self.state.pending else None
+                )
+                if self.state.running is None:
+                    return
+                job = self.state.running
+            result = self.bake(job)
+            with self.state.lock:
+                self.state.queued_keys.discard(job.key)
+                if not result.ok:
+                    self.state.last_error[job.key] = result.error
+                self.state.running = None
+            for cb in list(self.on_result):
+                try:
+                    cb(result)
+                except Exception as exc:  # noqa: BLE001 - callbacks are guests
+                    print(f"[lyrigen] result callback failed: {exc}")
+
+
+def _prompt(text: str | None) -> str | None:
+    """Kept for future engine experiments; currently unused (see bake)."""
+    if not text:
+        return None
+    cleaned = plain_text_from_lrc(text) if text.lstrip().startswith("[") else text
+    words = cleaned.split()
+    return " ".join(words[:64]) or None

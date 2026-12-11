@@ -1,0 +1,34 @@
+# lyrigen configuration — copy to ~/.config/lyrigen/config.toml
+# Defaults (shown) are tuned for an 8-core laptop CPU.
+
+# ---- Engine (faster-whisper) ----
+# model = "small"          # tiny | base | small | medium | large-v3
+# device = "cpu"           # cpu | cuda
+# compute_type = "int8"    # int8 | int8_float16 | float16 | float32
+# beam_size = 1            # greedy decoding: fastest, fine for songs
+# language = null          # auto-detect; or "en", "ja", ...
+# separate = false         # demucs vocal isolation first (needs demucs; slow on CPU)
+
+# ---- Word filtering / line building ----
+# word_prob_min = 0.3      # drop whisper words below this probability
+# line_gap_s = 0.45        # pause that starts a new lyric line
+# max_line_chars = 42
+# max_line_dur_s = 7.0
+# min_gap_line_s = 4.0     # emit an empty [gap] line for pauses >= this
+# dup_line_drop = 2        # drop repeated lines after N consecutive dups
+
+# ---- Alignment of known text ----
+# align_ratio_min = 0.45   # below this, keep whisper's own segmentation
+
+# ---- Server ----
+# host = "127.0.0.1"
+# port = 8741
+
+# ---- Paths ----
+# cache_dir = "~/.cache/lyrigen"
+# yt_dlp = "yt-dlp"
+# ffmpeg = "ffmpeg"
+
+# ---- Job queue ----
+# max_queue = 32
+# job_timeout_s = 1800
