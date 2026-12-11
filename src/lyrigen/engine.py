@@ -146,6 +146,18 @@ class FasterWhisperEngine:
         return words
 
 
+def _ensure_nltk_data() -> None:
+    """whisperx's align step needs NLTK punkt data; fetch it once per
+    machine (idempotent, cached on disk)."""
+    try:
+        import nltk
+
+        nltk.download("punkt", quiet=True)
+        nltk.download("punkt_tab", quiet=True)
+    except Exception as exc:  # noqa: BLE001 — data fetch is best-effort
+        print(f"[lyrigen] nltk data setup skipped: {exc}")
+
+
 class WhisperXEngine:
     """whisperx: batched STT + wav2vec2 forced alignment (GPU-class).
 
@@ -165,6 +177,7 @@ class WhisperXEngine:
         if self._model is None:
             import whisperx
 
+            _ensure_nltk_data()
             self._model = whisperx.load_model(
                 self.cfg.model,
                 self.cfg.device,
