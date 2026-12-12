@@ -123,41 +123,61 @@ class Baker:
 
     def fetch_image(self, url: str) -> tuple[bytes | None, str]:
         """Bounded artwork fetch: allowlisted https hosts — validated on
-        the initial URL AND every redirect hop — a total wall-clock
-        deadline (the per-read socket timeout alone lets a slow-drip
-        server run forever), 512KB response cap, image/* content-type
-        only, small in-memory cache. Returns (bytes, content_type) or
-        (None, '') on any refusal/failure."""
+        the initial URL AND every redirect hop — a TRUE total deadline
+        enforced across connection, redirects, headers, and body (the
+        fetch runs in a worker thread joined with the deadline; a
+        blocking read can no longer outlive it), 512KB response cap,
+        image/* content-type only, small in-memory cache. Returns
+        (bytes, content_type) or (None, '') on any refusal/failure."""
         if not self.image_allowed(url):
             return None, ""
         with self._image_lock:
             if url in self._image_cache:
                 return self._image_cache[url]
-        try:
-            opener = urllib.request.build_opener(
-                _AllowlistRedirectHandler(self.image_allowed))
-            req = urllib.request.Request(url, headers={
-                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) lyrigen/0.2"})
-            deadline = time.monotonic() + self.IMAGE_TIMEOUT
-            with opener.open(req, timeout=5.0) as r:
-                ctype = r.headers.get("Content-Type", "")
-                if not ctype.startswith("image/"):
-                    return None, ""
-                chunks: list[bytes] = []
-                total = 0
-                while True:
-                    if time.monotonic() > deadline:
-                        return None, ""
-                    chunk = r.read(16 * 1024)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > self.IMAGE_MAX_BYTES:
-                        return None, ""
-                    chunks.append(chunk)
-                data = b"".join(chunks)
-        except (OSError, ValueError):
+        result: list = [None, ""]
+
+        def worker() -> None:
+            try:
+                opener = urllib.request.build_opener(
+                    _AllowlistRedirectHandler(self.image_allowed))
+                req = urllib.request.Request(url, headers={
+                    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) lyrigen/0.2"})
+                deadline = time.monotonic() + self.IMAGE_TIMEOUT
+                with opener.open(req, timeout=5.0) as r:
+                    ctype = r.headers.get("Content-Type", "")
+                    if not ctype.startswith("image/"):
+                        return
+                    chunks: list[bytes] = []
+                    total = 0
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return
+                        # shrink the socket timeout as the deadline
+                        # approaches so a blocking read cannot outlive it
+                        try:
+                            r.fp.raw._sock.settimeout(max(0.1, min(5.0, remaining)))
+                        except (AttributeError, OSError):
+                            pass
+                        chunk = r.read(16 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > self.IMAGE_MAX_BYTES:
+                            return
+                        chunks.append(chunk)
+                    result[0], result[1] = b"".join(chunks), ctype
+            except (OSError, ValueError):
+                pass
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        # the join IS the total deadline: it covers connection,
+        # redirects, headers, and body — not just the gaps between reads
+        t.join(self.IMAGE_TIMEOUT)
+        if t.is_alive() or result[0] is None:
             return None, ""
+        data, ctype = result
         entry = (data, ctype)
         with self._image_lock:
             self._image_cache[url] = entry

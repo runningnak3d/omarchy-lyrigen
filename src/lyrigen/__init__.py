@@ -5,7 +5,7 @@ faster-whisper with word timestamps -> line segmentation or alignment of known
 text -> enhanced LRC (line + word timestamps) -> disk cache.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 
 def main() -> None:

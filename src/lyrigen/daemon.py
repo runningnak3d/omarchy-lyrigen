@@ -139,7 +139,8 @@ class LyrigenHandler(BaseHTTPRequestHandler):
         arg = lambda name: (q.get(name) or [""])[0]
 
         if route == "health":
-            self._send_json(200, {"ok": True})
+            from lyrigen import __version__
+            self._send_json(200, {"ok": True, "version": __version__})
         elif route == "image":
             # Bounded image proxy for the plugin's artwork: destination
             # allowlist, response cap, hard timeout — none of which Qt's
