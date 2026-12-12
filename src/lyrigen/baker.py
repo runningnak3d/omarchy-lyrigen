@@ -15,6 +15,8 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.parse
+import urllib.request
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -84,6 +86,55 @@ class _QueueState:
 
 
 class Baker:
+    # artwork destinations the image proxy will serve (https only)
+    IMAGE_HOSTS = (
+        "ytimg.com", "ggpht.com", "googleusercontent.com", "mozusercontent.com"
+    )
+    IMAGE_MAX_BYTES = 512 * 1024
+    IMAGE_TIMEOUT = 10.0
+    _image_cache: dict[str, tuple[bytes, str]] = {}
+    _image_lock = threading.Lock()
+    _IMAGE_CACHE_LIMIT = 64
+
+    def image_allowed(self, url: str) -> bool:
+        try:
+            parsed = urllib.parse.urlparse(url)
+        except ValueError:
+            return False
+        if parsed.scheme != "https" or not parsed.hostname:
+            return False
+        host = parsed.hostname.lower()
+        return any(host == h or host.endswith("." + h) for h in self.IMAGE_HOSTS)
+
+    def fetch_image(self, url: str) -> tuple[bytes | None, str]:
+        """Bounded artwork fetch: allowlisted https hosts, 10s timeout,
+        512KB response cap, small in-memory cache. Returns
+        (bytes, content_type) or (None, '') on any refusal/failure."""
+        if not self.image_allowed(url):
+            return None, ""
+        with self._image_lock:
+            if url in self._image_cache:
+                return self._image_cache[url]
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) lyrigen/0.2"})
+            with urllib.request.urlopen(req, timeout=self.IMAGE_TIMEOUT) as r:
+                ctype = r.headers.get("Content-Type", "application/octet-stream")
+                if not ctype.startswith("image/"):
+                    return None, ""
+                data = r.read(self.IMAGE_MAX_BYTES + 1)
+                if len(data) > self.IMAGE_MAX_BYTES:
+                    return None, ""
+        except (OSError, ValueError):
+            return None, ""
+        entry = (data, ctype)
+        with self._image_lock:
+            self._image_cache[url] = entry
+            if len(self._image_cache) > self._IMAGE_CACHE_LIMIT:
+                for key in list(self._image_cache)[:len(self._image_cache) - self._IMAGE_CACHE_LIMIT]:
+                    del self._image_cache[key]
+        return entry
+
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self.cache = LyricsCache(cfg)

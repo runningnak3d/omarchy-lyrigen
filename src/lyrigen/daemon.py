@@ -36,6 +36,7 @@ import re
 import subprocess
 import threading
 import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -139,6 +140,21 @@ class LyrigenHandler(BaseHTTPRequestHandler):
 
         if route == "health":
             self._send_json(200, {"ok": True})
+        elif route == "image":
+            # Bounded image proxy for the plugin's artwork: destination
+            # allowlist, response cap, hard timeout — none of which Qt's
+            # Image or QML XHR can enforce on their own.
+            url = arg("url")
+            data, ctype = self.baker.fetch_image(url)
+            if data is None:
+                self._send_json(404, {"error": "image not allowed or unavailable"})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "max-age=86400")
+            self.end_headers()
+            self.wfile.write(data)
         elif route == "status":
             snap = self.baker.snapshot()
             snap["stations"] = self.library.station_count()
