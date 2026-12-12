@@ -66,6 +66,12 @@ class Config:
     mpv_socket: str = ""            # default: $XDG_RUNTIME_DIR/lyrigen/mpv.sock
     radio: bool = True              # keep music rolling when the queue runs dry
 
+    # Closed-panel background bakes: fetching REMOTE media with nobody
+    # looking is opt-in (the marketplace review's privacy bar). Local
+    # files always bake in the background; panel-open queueing always
+    # counts as user-initiated.
+    bake_remote: bool = False
+
     @property
     def mpv_socket_path(self) -> str:
         if self.mpv_socket:

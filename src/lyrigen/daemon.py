@@ -569,6 +569,14 @@ class LyrigenHandler(BaseHTTPRequestHandler):
             artist=artist, title=title, album=album,
             source=file_url, text=transcript,
         )
+        # Privacy gate: a CLOSED-PANEL background queue asking to fetch
+        # REMOTE media is opt-in (cfg.bake_remote). Local files always
+        # bake; panel-open queueing (background unset) is user-initiated.
+        background = bool(data.get("background", False))
+        if background and job.source.startswith(("http://", "https://")) \
+                and not self.cfg.bake_remote:
+            self._send_json(200, {"status": "skipped-remote"})
+            return
         state = self.baker.enqueue(job)
         code = 202 if state == "queued" else 200
         self._send_json(code, {"status": state})

@@ -85,6 +85,21 @@ class _QueueState:
     last_error: dict[str, str] = field(default_factory=dict)
 
 
+class _AllowlistRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validates every redirect hop against the artwork allowlist — the
+    initial URL check alone is bypassable by a 302 to anywhere."""
+
+    def __init__(self, checker):
+        super().__init__()
+        self._checker = checker
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not self._checker(newurl):
+            raise urllib.error.URLError(
+                f"redirect to disallowed destination: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class Baker:
     # artwork destinations the image proxy will serve (https only)
     IMAGE_HOSTS = (
@@ -107,24 +122,40 @@ class Baker:
         return any(host == h or host.endswith("." + h) for h in self.IMAGE_HOSTS)
 
     def fetch_image(self, url: str) -> tuple[bytes | None, str]:
-        """Bounded artwork fetch: allowlisted https hosts, 10s timeout,
-        512KB response cap, small in-memory cache. Returns
-        (bytes, content_type) or (None, '') on any refusal/failure."""
+        """Bounded artwork fetch: allowlisted https hosts — validated on
+        the initial URL AND every redirect hop — a total wall-clock
+        deadline (the per-read socket timeout alone lets a slow-drip
+        server run forever), 512KB response cap, image/* content-type
+        only, small in-memory cache. Returns (bytes, content_type) or
+        (None, '') on any refusal/failure."""
         if not self.image_allowed(url):
             return None, ""
         with self._image_lock:
             if url in self._image_cache:
                 return self._image_cache[url]
         try:
+            opener = urllib.request.build_opener(
+                _AllowlistRedirectHandler(self.image_allowed))
             req = urllib.request.Request(url, headers={
                 "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) lyrigen/0.2"})
-            with urllib.request.urlopen(req, timeout=self.IMAGE_TIMEOUT) as r:
-                ctype = r.headers.get("Content-Type", "application/octet-stream")
+            deadline = time.monotonic() + self.IMAGE_TIMEOUT
+            with opener.open(req, timeout=5.0) as r:
+                ctype = r.headers.get("Content-Type", "")
                 if not ctype.startswith("image/"):
                     return None, ""
-                data = r.read(self.IMAGE_MAX_BYTES + 1)
-                if len(data) > self.IMAGE_MAX_BYTES:
-                    return None, ""
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    if time.monotonic() > deadline:
+                        return None, ""
+                    chunk = r.read(16 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > self.IMAGE_MAX_BYTES:
+                        return None, ""
+                    chunks.append(chunk)
+                data = b"".join(chunks)
         except (OSError, ValueError):
             return None, ""
         entry = (data, ctype)

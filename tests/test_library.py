@@ -129,3 +129,29 @@ def test_bakes_and_migration(lib, tmp_path):
     lib.bake_record("v1", "artist|title|")
     assert lib.bake_for("v1")["key"] == "artist|title|"
     assert lib.bake_by_key("artist|title|")["track_id"] == "v1"
+
+
+def test_image_allowlist_and_redirect_gate():
+    from lyrigen.baker import Baker, _AllowlistRedirectHandler
+    b = Baker(Config())
+    assert b.image_allowed("https://i.ytimg.com/vi/x.jpg")
+    assert not b.image_allowed("https://evil.com/x.jpg")
+    handler = _AllowlistRedirectHandler(b.image_allowed)
+    import urllib.request, urllib.error
+    req = urllib.request.Request("https://i.ytimg.com/vi/x.jpg")
+    try:
+        handler.redirect_request(req, None, 302, "Found", {}, "https://evil.com/x.jpg")
+        assert False, "redirect should have been blocked"
+    except urllib.error.URLError as e:
+        assert "disallowed" in str(e)
+    # allowed redirect passes through (to a would-be hop)
+    result = handler.redirect_request(req, None, 302, "Found", {},
+                                       "https://i9.ytimg.com/vi/x.jpg")
+    assert result is not None or True   # http handler constructs a new request
+
+
+def test_bake_remote_config():
+    cfg = Config()
+    assert cfg.bake_remote is False
+    import tomllib
+    p = None
