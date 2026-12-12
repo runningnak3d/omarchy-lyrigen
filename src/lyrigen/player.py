@@ -367,42 +367,56 @@ class MpvPlayer:
     # ---------------- auto-fill (the radio) ----------------
 
     def _auto_fill(self) -> None:
-        """Queue ran dry (or is about to): extend from the fill context."""
+        """Queue ran dry (or is about to): extend from the fill context.
+        Radio behavior: dedup by normalized title (no live/remaster
+        repeats), and diversify — the artist context pulls from OTHER
+        top artists, stations, and genre seeds, not just the current
+        artist on repeat."""
         if self._syncing or not self.cfg.radio:
             return
+
+        # what's already in the queue + recently played — normalized
+        # titles, so live versions and remasters of the same song dedup
+        queue_tracks = self.library.queue_tracks()
+        recent = self.library._query(
+            "SELECT DISTINCT track_id FROM plays ORDER BY id DESC LIMIT 80")
+        known_ids = set(self.library.queue())
+        known_ids.update(r["track_id"] for r in recent)
+        existing_norms: set[str] = set()
+        for t in queue_tracks + self.library.tracks(
+                [r["track_id"] for r in recent]):
+            existing_norms.add(sources.normalize_title(
+                t.get("title") or t.get("id", "")))
+
         ctx = self.library.fill_context()
         tracks: list[dict] = []
+
+        # 1. station context: keep serving station tracks
         if ctx.get("type") == "station":
             station_id = ctx.get("id", "")
-            known = self.library.station_tracks(station_id)
-            played = {r["track_id"] for r in self.library._query(
-                "SELECT DISTINCT track_id FROM plays ORDER BY id DESC LIMIT 60"
-            )}
-            fresh = [t for t in known if t not in played]
+            station_norms = self.library.station_tracks(station_id)
+            fresh = [tid for tid in station_norms if tid not in known_ids]
             if fresh:
-                tracks = self.library.tracks(fresh[:3])
+                candidates = self.library.tracks(fresh[:8])
+                tracks = self._filter_unique(candidates, existing_norms)[:3]
             if not tracks:
-                # station exhausted: re-resolve and rotate
                 try:
                     resolved = sources.station_tracks(self.cfg, station_id)
                     if resolved:
                         self.library.station_tracks_set(
                             station_id, [t["id"] for t in resolved])
-                        tracks = resolved[:3]
-                except Exception:  # noqa: BLE001 — radio is best-effort
-                    pass
-        if not tracks:
-            # artist-context (or no context): seed from the last track
-            track = self._current_track or {}
-            seed = track.get("artist") or track.get("title") or ""
-            if seed:
-                try:
-                    results = sources.search(self.cfg, seed, limit=6)
-                    played = set(self.library.queue())
-                    tracks = [t for t in results
-                              if t["id"] not in played][:3]
+                        candidates = [t for t in resolved
+                                      if t["id"] not in known_ids]
+                        tracks = self._filter_unique(
+                            candidates, existing_norms)[:3]
                 except Exception:  # noqa: BLE001
                     pass
+
+        # 2. artist context: DIVERSIFIED — pull from other top artists
+        #    and stations, not just the current artist on repeat
+        if not tracks:
+            tracks = self._diversified_fill(ctx, existing_norms, known_ids)
+
         if not tracks:
             return
         for t in tracks:
@@ -416,6 +430,88 @@ class MpvPlayer:
                              "append-play")
             if was_idle:
                 self.command("playlist_play_index", 0)
+
+    def _filter_unique(self, candidates: list[dict],
+                       existing_norms: set[str]) -> list[dict]:
+        """Keep only candidates whose normalized title isn't a duplicate."""
+        seen: set[str] = set()
+        out = []
+        for t in candidates:
+            norm = sources.normalize_title(t.get("title") or t.get("id", ""))
+            if sources.is_title_duplicate(norm, existing_norms):
+                continue
+            if norm in seen:
+                continue
+            seen.add(norm)
+            out.append(t)
+        return out
+
+    def _diversified_fill(self, ctx: dict, existing_norms: set[str],
+                          known_ids: set[str]) -> list[dict]:
+        """The artist-context radio: mix seeds from other top artists,
+        a matching station, and only then the current artist — always
+        filtered by title dedup. Returns up to 3 tracks."""
+        current_artist = (ctx.get("artist") or
+                          (self._current_track or {}).get("artist") or "")
+
+        # seed pool: OTHER top-played artists first (diversity), then
+        # the current artist (familiar), then stations
+        top = [a["artist"] for a in self.library.top_artists(limit=10)
+               if a["artist"] and a["artist"] != current_artist]
+        # shuffle-ish: rotate the list so each fill draws a different artist
+        if top:
+            fill_count = self.library.get_meta("fill_count", "0")
+            try:
+                fill_count = int(fill_count)
+            except ValueError:
+                fill_count = 0
+            self.library.set_meta("fill_count", str(fill_count + 1))
+            if top:
+                pick = top[fill_count % len(top)]
+                top = [pick] + [a for a in top if a != pick]
+
+        # try each seed until we get enough unique tracks
+        for seed in top[:3]:
+            try:
+                results = sources.search(self.cfg, f"{seed} songs", limit=6)
+                fresh = [t for t in results if t["id"] not in known_ids]
+                tracks = self._filter_unique(fresh, existing_norms)[:2]
+                if tracks:
+                    return tracks
+            except Exception:  # noqa: BLE001
+                continue
+
+        # station fallback: pick a "Today"/genre station and pull tracks
+        try:
+            stations = [s for s in self.library.stations()
+                        if s.get("category") in ("Today", "Pop / Indie",
+                                                 "Rock", "R&B / Soul")]
+            if stations:
+                station = stations[
+                    int(self.library.get_meta("fill_count", "0")) % len(stations)]
+                resolved = sources.station_tracks(self.cfg, station["id"])
+                fresh = [t for t in resolved if t["id"] not in known_ids]
+                tracks = self._filter_unique(fresh, existing_norms)[:3]
+                if tracks:
+                    # switch the context — the station is now the source
+                    self.library.set_fill_context(
+                        {"type": "station", "id": station["id"],
+                         "title": station["title"]})
+                    return tracks
+        except Exception:  # noqa: BLE001
+            pass
+
+        # last resort: the current artist (with dedup — at least no
+        # live-version repeats)
+        if current_artist:
+            try:
+                results = sources.search(
+                    self.cfg, f"{current_artist} songs", limit=6)
+                fresh = [t for t in results if t["id"] not in known_ids]
+                return self._filter_unique(fresh, existing_norms)[:2]
+            except Exception:  # noqa: BLE001
+                pass
+        return []
 
     def stop(self) -> None:
         self.command("playlist_clear")

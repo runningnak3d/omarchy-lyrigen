@@ -57,6 +57,49 @@ def split_artist(title: str) -> tuple[str, str]:
     return "", title
 
 
+# ---- title normalization + duplicate detection ----
+
+# bracketed junk: (Official Video), [HD], (Live 1984), (Remastered 2011)...
+_BRACKET_JUNK = re.compile(r'[\(\[][^)\]]*[\)\]]', re.I)
+# standalone junk words: "official video", "live", "remastered", "best version"...
+_WORD_JUNK = re.compile(
+    r'\b(official|video|audio|lyrics?|hd|4k|mv|remaster(?:ed)?|live|best version|'
+    r'music video|visualizer|version|full album|single|feat\.?|ft\.|featuring|'
+    r'high quality|with lyrics|w\/ lyrics|lyric video)\b',
+    re.I
+)
+# year markers: "1984", "84", "2011 remaster" — often just version noise
+_YEAR_JUNK = re.compile(r'\b(19|20)\d{2}\b')
+
+
+def normalize_title(title: str) -> str:
+    """Normalize a track title for duplicate detection: strips bracket
+    groups, version markers (live/remaster/official video), and year
+    references, so 'It's My Life (Official Video)' and 'it's my life
+    live 1984 Best Version' both reduce to 'it's my life'."""
+    t = _BRACKET_JUNK.sub(" ", title)
+    t = _WORD_JUNK.sub(" ", t)
+    t = _YEAR_JUNK.sub(" ", t)
+    # strip decorative quotes
+    t = re.sub(r'["\u201c\u201d\u2018\u2019\']', "", t)
+    # collapse whitespace, lowercase
+    return " ".join(t.lower().split())
+
+
+def is_title_duplicate(norm: str, existing: set[str]) -> bool:
+    """True if a normalized title duplicates any existing one — exact
+    match, or containment either way ('never gonna give you up' matches
+    'never gonna give you up 4k remastered')."""
+    if not norm or len(norm) < 4:
+        return True   # too short to be meaningful — treat as dup
+    if norm in existing:
+        return True
+    for e in existing:
+        if norm in e or e in norm:
+            return True
+    return False
+
+
 def search(cfg: Config, query: str, limit: int = 8) -> list[dict]:
     out = _ytdl(cfg, [
         f"ytsearch{limit}:{query}", "--skip-download", "--no-playlist",

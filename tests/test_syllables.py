@@ -83,3 +83,30 @@ def test_align_word_chars_punctuation_ok():
     assert carried is not None
     assert carried[-1][0] == "."
     assert carried[-1][1] is None
+
+
+# ---------------- title normalization / dedup ----------------
+
+def test_normalize_title():
+    from lyrigen.sources import normalize_title
+    assert normalize_title("It's My Life (Official Video)") == "its my life"
+    assert normalize_title("it's my life live 1984 Best Version") == "its my life"
+    assert normalize_title("Never Gonna Give You Up [4K Remastered]") == "never gonna give you up"
+    assert normalize_title("Talk Talk - It's My Life (Official Music Video)") != ""  # full title includes artist
+    assert normalize_title("Life's What You Make It") == "lifes what you make it"
+
+
+def test_title_dedup():
+    from lyrigen.sources import normalize_title, is_title_duplicate
+    existing = {normalize_title("It's My Life (Official Video)")}
+    assert is_title_duplicate(normalize_title("it's my life live 1984"), existing)
+    assert is_title_duplicate(normalize_title("It's My Life [Remastered]"), existing)
+    assert not is_title_duplicate(normalize_title("Life's What You Make It"), existing)
+    assert not is_title_duplicate(normalize_title("Talk Talk"), existing)
+
+
+def test_title_dedup_containment():
+    from lyrigen.sources import normalize_title, is_title_duplicate
+    existing = {normalize_title("Holding Out for a Hero")}
+    # a longer title that contains the existing one
+    assert is_title_duplicate(normalize_title("Holding Out for a Hero (Extended)"), existing)
