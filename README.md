@@ -4,7 +4,7 @@ Turns any audio (local file, URL, or the track currently playing) into an
 **enhanced LRC** with real per-word timestamps — a local, free, cache-forever
 replacement for cloud transcription APIs like Karadeo's `/api/transcribe`.
 
-Built to power the karaoke mode of the `swango.cava` Omarchy plugin, but the
+Built to power the karaoke mode of the [swango.cava Omarchy plugin](https://github.com/runningnak3d/omarchy-cava), but the
 CLI and daemon are standalone.
 
 ## How it works

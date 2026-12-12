@@ -1,7 +1,7 @@
 [project]
 name = "lyrigen"
 version = "0.1.0"
-description = "Add your description here"
+description = "Local word-level lyrics (enhanced LRC) + account-free YouTube music player daemon — companion to the swango.cava Omarchy plugin"
 readme = "README.md"
 authors = [
     { name = "Brian Swango", email = "runningnak3d@gmail.com" }
