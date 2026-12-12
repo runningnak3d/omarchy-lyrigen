@@ -187,12 +187,21 @@ class MpvPlayer:
         return [f"https://www.youtube.com/watch?v={t}" for t in track_ids]
 
     def _rehydrate(self) -> None:
-        """On (re)connect: mirror the DB queue into the idle player."""
+        """On (re)connect: mirror the DB queue into the idle player, and
+        clear mpv when the DB queue is empty (the two can diverge after
+        external queue clears or daemon restarts)."""
         ids = self.library.queue()
-        if not ids:
-            return
         try:
-            if self.command("get_property", "playlist-count") == 0:
+            mpv_count = self.command("get_property", "playlist-count") or 0
+            if not ids:
+                if mpv_count > 0:
+                    # DB queue empty but mpv still playing stale tracks
+                    self._syncing = True
+                    self.command("playlist_clear")
+                    self.command("stop")
+                    self._syncing = False
+                return
+            if mpv_count == 0:
                 self._syncing = True
                 for url in self._urls(ids):
                     self.command("loadfile", url, "append-play")
