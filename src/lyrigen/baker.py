@@ -110,6 +110,10 @@ class Baker:
     _image_cache: dict[str, tuple[bytes, str]] = {}
     _image_lock = threading.Lock()
     _IMAGE_CACHE_LIMIT = 64
+    # bounded worker pool: a stalled CDN shouldn't be able to occupy
+    # every handler thread with lingering fetch workers
+    _image_semaphore = threading.BoundedSemaphore(4)
+    _image_inflight: set[str] = set()
 
     def image_allowed(self, url: str) -> bool:
         try:
@@ -124,17 +128,23 @@ class Baker:
     def fetch_image(self, url: str) -> tuple[bytes | None, str]:
         """Bounded artwork fetch: allowlisted https hosts — validated on
         the initial URL AND every redirect hop — a TRUE total deadline
-        enforced across connection, redirects, headers, and body (the
-        fetch runs in a worker thread joined with the deadline; a
-        blocking read can no longer outlive it), 512KB response cap,
-        image/* content-type only, small in-memory cache. Returns
-        (bytes, content_type) or (None, '') on any refusal/failure."""
+        enforced across connection, redirects, headers, and body, a
+        bounded worker pool (max 4 concurrent fetches; a stalled CDN
+        cannot occupy the daemon with lingering workers), connection
+        cancellation on deadline (the worker closes its socket so a
+        blocked connect/read is released rather than left running),
+        512KB response cap, image/* content-type only, small in-memory
+        cache. Returns (bytes, content_type) or (None, '')."""
         if not self.image_allowed(url):
             return None, ""
         with self._image_lock:
             if url in self._image_cache:
                 return self._image_cache[url]
+            if url in self._image_inflight:
+                return None, ""          # already being fetched
+            self._image_inflight.add(url)
         result: list = [None, ""]
+        cancel: list = [None]            # live socket, for deadline close
 
         def worker() -> None:
             try:
@@ -144,6 +154,12 @@ class Baker:
                     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) lyrigen/0.2"})
                 deadline = time.monotonic() + self.IMAGE_TIMEOUT
                 with opener.open(req, timeout=5.0) as r:
+                    # capture the live socket so the deadline path can
+                    # force-close it, releasing a blocked connect/read
+                    try:
+                        cancel[0] = r.fp.raw._sock
+                    except (AttributeError, OSError):
+                        pass
                     ctype = r.headers.get("Content-Type", "")
                     if not ctype.startswith("image/"):
                         return
@@ -169,13 +185,35 @@ class Baker:
                     result[0], result[1] = b"".join(chunks), ctype
             except (OSError, ValueError):
                 pass
+            finally:
+                with self._image_lock:
+                    self._image_inflight.discard(url)
 
+        # worker pool bound: at most 4 fetch workers at once; a caller
+        # that can't acquire a slot returns empty rather than queueing
+        # yet another lingering thread
+        if not self._image_semaphore.acquire(timeout=0.5):
+            with self._image_lock:
+                self._image_inflight.discard(url)
+            return None, ""
         t = threading.Thread(target=worker, daemon=True)
         t.start()
         # the join IS the total deadline: it covers connection,
         # redirects, headers, and body — not just the gaps between reads
         t.join(self.IMAGE_TIMEOUT)
-        if t.is_alive() or result[0] is None:
+        if t.is_alive():
+            # cancel: force-close the worker's socket so a blocked
+            # connect or read is released NOW rather than lingering
+            sock = cancel[0]
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            self._image_semaphore.release()
+            return None, ""
+        self._image_semaphore.release()
+        if result[0] is None:
             return None, ""
         data, ctype = result
         entry = (data, ctype)
