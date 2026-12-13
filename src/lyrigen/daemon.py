@@ -168,9 +168,9 @@ class LyrigenHandler(BaseHTTPRequestHandler):
                 return
             page = max(0, int(arg("page") or "0"))
             per_page = 15
-            # page 0 = results 1-15, page 1 = results 16-30, etc.
-            # fetch (page+1)*per_page results, return only the page's slice
-            total_needed = (page + 1) * per_page
+            # fetch one extra result so we can detect if there's more
+            # beyond this page (len > (page+1)*per_page means has_more)
+            total_needed = (page + 1) * per_page + 1
             results = sources.search(self.cfg, query, limit=total_needed)
             start = page * per_page
             page_results = results[start:start + per_page]
