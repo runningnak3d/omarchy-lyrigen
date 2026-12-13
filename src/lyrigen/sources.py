@@ -103,17 +103,23 @@ def is_title_duplicate(norm: str, existing: set[str]) -> bool:
 
 
 def search(cfg: Config, query: str, limit: int = 8) -> list[dict]:
+    """Fast search: flat-playlist mode gets ID/title/duration from the
+    search results page (2s for 15 results vs 2min30s with full metadata).
+    Thumbnails are constructed from the video ID — yt-dlp doesn't need
+    to fetch each video's page for them."""
     out = _ytdl(cfg, [
-        f"ytsearch{limit}:{query}", "--skip-download", "--no-playlist",
-        "--no-warnings", "-q",
-        "--print", "%(id)s\t%(title)s\t%(duration)s\t%(thumbnail)s",
-    ])
+        f"ytsearch{limit}:{query}", "--flat-playlist",
+        "--skip-download", "--no-playlist", "--no-warnings", "-q",
+        "--print", "%(id)s\t%(title)s\t%(duration)s",
+    ], timeout=30)
     results = []
     for line in out.splitlines():
         d = _parse_tab_line(line)
         if d:
             artist, title = split_artist(d.get("title") or "")
             d["artist"], d["title"] = artist, title or d.get("title", "")
+            # construct the thumbnail URL — no extra metadata fetch needed
+            d["thumbnail"] = f"https://i.ytimg.com/vi/{d['id']}/mqdefault.jpg"
             results.append(d)
     return results
 
