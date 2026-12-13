@@ -300,6 +300,8 @@ class LyrigenHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": level >= 0, "volume": level})
         elif route == "play":
             self._handle_play(data)
+        elif route == "similar":
+            self._handle_similar(data)
         elif route == "transcribe":
             self._handle_transcribe(data)
         else:
@@ -478,6 +480,87 @@ class LyrigenHandler(BaseHTTPRequestHandler):
         return []
 
     # ---------------- playback ----------------
+
+    def _handle_similar(self, data: dict) -> None:
+        """POST /api/similar {artist, title, id} -> {tracks: [...]}
+
+        Given a seed track (the top search result), find similar but
+        DIFFERENT songs: other tracks by the same artist (title-deduped
+        against the seed), songs by other top-played artists, and a
+        station track if the pool runs thin. All deduped."""
+        artist = str(data.get("artist") or "")
+        title = str(data.get("title") or "")
+        seed_id = str(data.get("id") or "")
+        if not title and not artist:
+            self._send_json(400, {"error": "artist or title required"})
+            return
+
+        seed_norm = sources.normalize_title(title)
+        all_norms = {seed_norm}
+        out: list[dict] = []
+
+        # 1. other songs by the same artist (excluding the seed)
+        if artist:
+            try:
+                found = sources.search(self.cfg, f"{artist} songs", limit=8)
+                for t in found:
+                    norm = sources.normalize_title(t.get("title", ""))
+                    if (t["id"] != seed_id
+                            and not sources.is_title_duplicate(norm, all_norms)):
+                        all_norms.add(norm)
+                        out.append(t)
+                        if len(out) >= 3:
+                            break
+            except Exception:  # noqa: BLE001
+                pass
+
+        # 2. songs by other top-played artists (diversity)
+        try:
+            top = [a["artist"] for a in self.library.top_artists(limit=8)
+                   if a["artist"] and a["artist"] != artist][:2]
+            for other in top:
+                found = sources.search(self.cfg, f"{other} songs", limit=3)
+                for t in found[:2]:
+                    norm = sources.normalize_title(t.get("title", ""))
+                    if not sources.is_title_duplicate(norm, all_norms):
+                        all_norms.add(norm)
+                        t["similar_source"] = other
+                        out.append(t)
+                        if len(out) >= 5:
+                            break
+                if len(out) >= 5:
+                    break
+        except Exception:  # noqa: BLE001
+            pass
+
+        # 3. station track if the pool is thin
+        if len(out) < 3:
+            try:
+                import random
+                stations = [s for s in self.library.stations()
+                            if s.get("category") in ("Today", "Pop / Indie",
+                                                     "Rock", "R&B / Soul")]
+                if stations:
+                    station = random.choice(stations)
+                    resolved = sources.station_tracks(self.cfg, station["id"])
+                    for t in resolved[:4]:
+                        norm = sources.normalize_title(t.get("title", ""))
+                        if not sources.is_title_duplicate(norm, all_norms):
+                            all_norms.add(norm)
+                            t["similar_source"] = station["title"]
+                            out.append(t)
+                            if len(out) >= 6:
+                                break
+            except Exception:  # noqa: BLE001
+                pass
+
+        # mark library presence for the UI
+        for t in out:
+            known = self.library.track(t["id"])
+            t["in_library"] = bool(known)
+            t["favorite"] = bool(known and known["favorite"])
+
+        self._send_json(200, {"tracks": out[:6]})
 
     def _handle_play(self, data: dict) -> None:
         """Play by url/query/track_id through the library. Routing honors
