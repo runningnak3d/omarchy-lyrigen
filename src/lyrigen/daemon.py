@@ -196,6 +196,15 @@ class LyrigenHandler(BaseHTTPRequestHandler):
         elif route == "queue":
             tracks = self.library.queue_tracks()
             current = self.player.current()
+            # Backfill missing thumbnails in a background thread —
+            # the queue returns immediately, thumbnails appear on the
+            # next poll (2s) after yt-dlp resolves them
+            missing = [t for t in tracks if not t.get("thumbnail")]
+            if missing:
+                threading.Thread(
+                    target=self._backfill_thumbnails,
+                    args=(missing,), daemon=True
+                ).start()
             self._send_json(200, {
                 "current": current,
                 "context": self.library.fill_context(),
@@ -252,6 +261,20 @@ class LyrigenHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "not found"})
 
     # ---------------- POST ----------------
+
+    def _backfill_thumbnails(self, tracks: list[dict]) -> None:
+        """Resolve missing thumbnails for queue tracks (batch yt-dlp call,
+        background thread — the queue UI's 2s poll picks them up)."""
+        ids = [t["id"] for t in tracks[:20]]   # batch cap: 20 per call
+        if not ids:
+            return
+        try:
+            resolved = sources.resolve(self.cfg, ids)
+            for t in resolved:
+                if t.get("thumbnail"):
+                    self.library.upsert_track(t)
+        except Exception as exc:  # noqa: BLE001 — best-effort
+            print(f"[lyrigen] thumbnail backfill failed: {exc}")
 
     def _route_post(self, parsed, parts, data: dict) -> None:
         route = "/".join(parts[1:]) if parts and parts[0] == "api" else ""

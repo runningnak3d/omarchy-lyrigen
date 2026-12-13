@@ -126,6 +126,7 @@ def resolve(cfg: Config, ids: list[str]) -> list[dict]:
     urls = [f"https://www.youtube.com/watch?v={i}" for i in ids]
     out = _ytdl(cfg, [
         "--skip-download", "--no-playlist", "--no-warnings", "-q",
+        "--ignore-errors",   # unavailable videos don't kill the batch
         "--print", "%(id)s\t%(title)s\t%(channel)s\t%(duration)s\t%(thumbnail)s",
         *urls,
     ])
