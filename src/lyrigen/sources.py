@@ -46,6 +46,8 @@ def _parse_tab_line(line: str) -> dict | None:
         out["title"] = parts[1].strip()
     if len(parts) > 2 and parts[2].strip().isdigit():
         out["duration_s"] = float(parts[2].strip())
+    if len(parts) > 3 and parts[3].strip().startswith("http"):
+        out["thumbnail"] = parts[3].strip()
     return out
 
 
@@ -104,7 +106,7 @@ def search(cfg: Config, query: str, limit: int = 8) -> list[dict]:
     out = _ytdl(cfg, [
         f"ytsearch{limit}:{query}", "--skip-download", "--no-playlist",
         "--no-warnings", "-q",
-        "--print", "%(id)s\t%(title)s\t%(duration)s",
+        "--print", "%(id)s\t%(title)s\t%(duration)s\t%(thumbnail)s",
     ])
     results = []
     for line in out.splitlines():
@@ -147,7 +149,7 @@ def station_tracks(cfg: Config, station_id: str) -> list[dict]:
     track dicts (id, title, artist, duration)."""
     out = _ytdl(cfg, [
         "--flat-playlist", "--skip-download", "--no-warnings", "-q",
-        "--print", "%(id)s\t%(title)s\t%(duration)s",
+        "--print", "%(id)s\t%(title)s\t%(duration)s\t%(thumbnail)s",
         f"https://www.youtube.com/playlist?list={station_id}",
     ], timeout=180)
     tracks = []
@@ -164,7 +166,7 @@ def channel_tracks(cfg: Config, handle: str) -> list[dict]:
     url = handle if handle.startswith("http") else f"https://www.youtube.com/{handle}"
     out = _ytdl(cfg, [
         "--flat-playlist", "--skip-download", "--no-warnings", "-q",
-        "--print", "%(id)s\t%(title)s\t%(duration)s",
+        "--print", "%(id)s\t%(title)s\t%(duration)s\t%(thumbnail)s",
         f"{url}/videos",
     ], timeout=180)
     tracks = []
