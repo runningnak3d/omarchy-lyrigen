@@ -166,7 +166,7 @@ class LyrigenHandler(BaseHTTPRequestHandler):
             if not query:
                 self._send_json(400, {"error": "q required"})
                 return
-            results = sources.search(self.cfg, query, limit=8)
+            results = sources.search(self.cfg, query, limit=15)
             for r in results:   # library context for the UI
                 t = self.library.track(r["id"])
                 r["in_library"] = bool(t)
@@ -518,7 +518,7 @@ class LyrigenHandler(BaseHTTPRequestHandler):
             if len(out) >= 4:
                 break
             try:
-                found = sources.search(self.cfg, f"{co} songs", limit=4)
+                found = sources.search(self.cfg, f"{co} songs", limit=6)
                 try_add(found[:2], f"also played: {co}")
             except Exception:  # noqa: BLE001
                 pass
@@ -526,7 +526,7 @@ class LyrigenHandler(BaseHTTPRequestHandler):
         # 2. genre search: YouTube returns OTHER artists for this query
         if len(out) < 4 and artist:
             try:
-                found = sources.search(self.cfg, f"{artist} similar", limit=8)
+                found = sources.search(self.cfg, f"{artist} similar", limit=12)
                 # exclude same-artist results — we want genre-mates
                 try_add(found, "similar to " + artist)
             except Exception:  # noqa: BLE001
@@ -553,7 +553,7 @@ class LyrigenHandler(BaseHTTPRequestHandler):
                 top = [a["artist"] for a in self.library.top_artists(limit=8)
                        if a["artist"] and a["artist"] != artist][:2]
                 for other in top:
-                    found = sources.search(self.cfg, f"{other} songs", limit=3)
+                    found = sources.search(self.cfg, f"{other} songs", limit=5)
                     try_add(found[:2], f"you listen to {other}")
             except Exception:  # noqa: BLE001
                 pass
@@ -580,7 +580,7 @@ class LyrigenHandler(BaseHTTPRequestHandler):
             t["in_library"] = bool(known)
             t["favorite"] = bool(known and known["favorite"])
 
-        self._send_json(200, {"tracks": out[:6]})
+        self._send_json(200, {"tracks": out[:10]})
 
     def _handle_play(self, data: dict) -> None:
         """Play by url/query/track_id through the library. Routing honors
