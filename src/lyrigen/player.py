@@ -51,6 +51,12 @@ class MpvPlayer:
         self._req = 0
         self._current_track: dict | None = None
         self._syncing = False
+        # last known queue position of the playing track — None once mpv
+        # goes idle. A non-None value at socket EOF means mpv died while
+        # music was playing (video window closed) → recover.
+        self._last_pos: int | None = None
+        # resume target for the rehydrate that follows a recover
+        self._resume_idx: int | None = None
         self._filling = False   # auto-fill mutex — concurrent events race
 
     # ---------------- lifecycle ----------------
@@ -107,12 +113,15 @@ class MpvPlayer:
 
     def _read_loop(self) -> None:
         buf = b""
+        died_playing = False
         while self._sock is not None:
             try:
                 chunk = self._sock.recv(65536)
             except OSError:
+                died_playing = self._last_pos is not None
                 break
             if not chunk:
+                died_playing = self._last_pos is not None
                 break
             buf += chunk
             while b"\n" in buf:
@@ -125,6 +134,35 @@ class MpvPlayer:
                     continue
                 self._dispatch(msg)
         self.close()
+        if died_playing:
+            # The user closed the video window: mpv exits cleanly (code
+            # 0), so the unit's Restart=on-failure does NOT fire. Recover
+            # the queue instead of going silent.
+            threading.Thread(target=self._recover, daemon=True).start()
+
+    def _recover(self) -> None:
+        """mpv died while music was playing. Restart the unit and resume
+        the queue at the track that was on — _rehydrate honors
+        _resume_idx so the queue replays from there, not from the top."""
+        ids = self.library.queue()
+        pos = self._last_pos
+        self._last_pos = None
+        if pos is None or not ids:
+            return
+        # set BEFORE any wait — a concurrent ensure() (UI poll) may reach
+        # _rehydrate first and must find the resume target in place
+        self._resume_idx = max(0, min(pos, len(ids) - 1))
+        try:
+            time.sleep(1.0)   # let systemd settle after the clean exit
+            self.ensure()
+            # The fresh mpv starts with the unit's audio default, so the
+            # live state is audio-only no matter what the meta says — and
+            # closing the video window MEANS "video off". Persist that
+            # intent so the pill, the meta and the format agree.
+            if self.video_on():
+                self.set_video(False)
+        except Exception:  # noqa: BLE001 — never leave the flag wedged
+            self._resume_idx = None
 
     def _dispatch(self, msg: dict) -> None:
         rid = msg.get("request_id")
@@ -136,10 +174,12 @@ class MpvPlayer:
             return
         name = msg.get("name")
         if name == "idle-active" and msg.get("data") is True:
+            self._last_pos = None   # natural stop — no recovery wanted
             threading.Thread(target=self._auto_fill, daemon=True).start()
         elif name == "playlist-playing-pos":
             pos = msg.get("data")
             if isinstance(pos, int) and pos >= 0:
+                self._last_pos = pos
                 threading.Thread(
                     target=self._on_track_start, args=(pos,), daemon=True
                 ).start()
@@ -203,10 +243,18 @@ class MpvPlayer:
                     self._syncing = False
                 return
             if mpv_count == 0:
+                resume = self._resume_idx
+                self._resume_idx = None
                 self._syncing = True
                 for url in self._urls(ids):
-                    self.command("loadfile", url, "append-play")
+                    # resume: rebuild the full queue silently (order must
+                    # stay aligned with the DB queue), jump after
+                    self.command("loadfile", url,
+                                 "append" if resume is not None
+                                 else "append-play")
                 self._syncing = False
+                if resume is not None and resume < len(ids):
+                    self.command("playlist_play_index", resume)
         except PlayerError:
             self._syncing = False
 
@@ -341,6 +389,37 @@ class MpvPlayer:
     def set_video(self, on: bool) -> None:
         self.library.set_meta("video_mode", "1" if on else "0")
         self._set_video_format()
+        # ytdl-format only affects the NEXT load — the currently playing
+        # stream needs its own handling or the toggle does nothing live
+        self._apply_video_live(on)
+
+    def _apply_video_live(self, on: bool) -> None:
+        """Apply the video toggle to the current playback. A video-format
+        load has a real video track: flip mpv's `vid` property — the
+        window closes/reopens instantly, audio never hiccups. An
+        audio-only load has no video stream to un-hide: turning video ON
+        must reload the file (yt-dlp re-resolves with the video format
+        already set above), resuming at the current position."""
+        try:
+            if not self.ensure():
+                return
+            has_video = any(
+                t.get("type") == "video" and not t.get("albumart")
+                for t in (self.command("get_property", "track-list") or []))
+            if not has_video:
+                if not on:
+                    return   # already audio-only — nothing to close
+                path = self.command("get_property", "path")
+                if not path:
+                    return   # idle — next load picks up the format
+                pos = self.command("get_property", "playback-time") or 0
+                # mpv 0.38+: loadfile url <flags> <index=-1> <options>
+                self.command("loadfile", path, "replace", -1,
+                             {"start": str(int(pos))})
+                return
+            self.command("set_property", "vid", "auto" if on else "no")
+        except PlayerError:
+            pass
 
     def video_on(self) -> bool:
         return self.library.get_meta("video_mode", "0") == "1"
