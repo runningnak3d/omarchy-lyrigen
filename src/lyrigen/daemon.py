@@ -289,6 +289,8 @@ class LyrigenHandler(BaseHTTPRequestHandler):
 
         if route == "queue":
             self._post_queue(data)
+        elif route == "queue/regenerate":
+            self._handle_requeue(data)
         elif route == "queue/station" or route == "stations/play":
             self._post_station_play(data)
         elif route == "queue-lyrics":
@@ -513,6 +515,119 @@ class LyrigenHandler(BaseHTTPRequestHandler):
         return []
 
     # ---------------- playback ----------------
+
+    def _handle_requeue(self, data: dict) -> None:
+        """POST /api/queue/regenerate — replace the queue with fresh music
+        based on the current queue's artists (or play history if empty).
+
+        Mixes: more by the current artists (different songs), co-listened
+        artists, genre-mates, and station tracks. Shuffled, 12 tracks."""
+        import random
+
+        # 1. seed artists: current queue's artists, or top-played if empty
+        tracks = self.library.queue_tracks()
+        if tracks:
+            artists = list(dict.fromkeys(
+                t.get("artist", "") for t in tracks if t.get("artist")))
+        else:
+            artists = [a["artist"] for a in self.library.top_artists(limit=4)
+                       if a["artist"]]
+
+        if not artists:
+            self._send_json(400, {"error": "nothing to seed from"})
+            return
+
+        seed_artist = artists[0]
+
+        # 2. collect fresh tracks from multiple sources
+        collected: list[dict] = []
+        seen_norms: set[str] = set()
+        # seed artist names (lowercased) for the cover filter below
+        seed_lowers = {a.lower() for a in artists[:3] if a}
+
+        def try_add(candidates: list[dict]) -> None:
+            for t in candidates:
+                title_lower = (t.get("title") or "").lower()
+                artist_lower = (t.get("artist") or "").lower()
+                norm = sources.normalize_title(t.get("title", ""))
+                if sources.is_compilation(t.get("title", ""),
+                                          t.get("duration_s", 0)):
+                    continue   # 'Greatest Hits (Full Album)' = 88 min
+                # covers / tributes / documentaries ABOUT a seed artist,
+                # not by them ("Shoegaze Band Covers Fleetwood Mac...")
+                if any(s in title_lower and s != artist_lower
+                       for s in seed_lowers):
+                    continue
+                if not sources.is_title_duplicate(norm, seen_norms):
+                    seen_norms.add(norm)
+                    collected.append(t)
+
+        # more by the current artists (fresh songs, not in the old queue)
+        old_ids = {t["id"] for t in tracks}
+        for artist in artists[:3]:
+            try:
+                found = sources.search(self.cfg, f"{artist} songs", limit=6)
+                for t in found:
+                    # videos titled without the artist — we know it, we
+                    # searched for "{artist} songs"
+                    if not t.get("artist"):
+                        t["artist"] = artist
+                try_add([t for t in found if t["id"] not in old_ids][:2])
+            except Exception:  # noqa: BLE001
+                pass
+
+        # co-listened artists (people who like X also listen to Y)
+        for co in self.library.co_listening_artists(seed_artist)[:2]:
+            if len(collected) >= 8:
+                break
+            try:
+                found = sources.search(self.cfg, f"{co} songs", limit=4)
+                for t in found:
+                    if not t.get("artist"):
+                        t["artist"] = co
+                try_add(found[:2])
+            except Exception:  # noqa: BLE001
+                pass
+
+        # genre-mates
+        if len(collected) < 8:
+            try:
+                found = sources.search(self.cfg, f"{seed_artist} similar", limit=6)
+                try_add(found)
+            except Exception:  # noqa: BLE001
+                pass
+
+        # station tracks
+        if len(collected) < 6:
+            try:
+                cats = self.library.suggest_categories(seed_artist)
+                stations = [s for s in self.library.stations()
+                            if s.get("category") in cats]
+                if stations:
+                    station = random.choice(stations[:6])
+                    resolved = sources.station_tracks(self.cfg, station["id"])
+                    try_add(resolved[:5])
+            except Exception:  # noqa: BLE001
+                pass
+
+        if not collected:
+            self._send_json(404, {"error": "could not generate a new queue"})
+            return
+
+        # 3. shuffle for variety, cap at 12
+        random.shuffle(collected)
+        collected = collected[:12]
+
+        # 4. replace the queue
+        for t in collected:
+            self.library.upsert_track(t)
+        self.player.play_tracks(collected)
+
+        self._send_json(200, {
+            "ok": True,
+            "queued": len(collected),
+            "seed_artists": artists[:3],
+        })
 
     def _handle_similar(self, data: dict) -> None:
         """POST /api/similar {artist, title, id, exclude_ids?} -> {tracks: [...]}

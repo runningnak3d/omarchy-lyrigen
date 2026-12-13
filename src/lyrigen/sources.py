@@ -52,10 +52,18 @@ def _parse_tab_line(line: str) -> dict | None:
 
 
 def split_artist(title: str) -> tuple[str, str]:
-    """'Rick Astley - Never Gonna Give You Up' -> (artist, title)."""
-    if " - " in title:
-        artist, _, rest = title.partition(" - ")
-        return artist.strip(), rest.strip()
+    """'Rick Astley - Never Gonna Give You Up' -> (artist, title).
+    Handles hyphen, en-dash, and em-dash separators ('Artist – Title'),
+    plus the double-space pattern YouTube titles use ('Y&T  Don't
+    Stop Runnin'') when there's no dash at all."""
+    for sep in (" - ", " \u2013 ", " \u2014 "):   # hyphen, en-dash, em-dash
+        if sep in title:
+            artist, _, rest = title.partition(sep)
+            return artist.strip(), rest.strip()
+    # 2+ spaces = artist separator on YouTube titles
+    parts = re.split(r"\s{2,}", title.strip(), maxsplit=1)
+    if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+        return parts[0].strip(), parts[1].strip()
     return "", title
 
 
@@ -99,6 +107,34 @@ def is_title_duplicate(norm: str, existing: set[str]) -> bool:
     for e in existing:
         if norm in e or e in norm:
             return True
+    return False
+
+
+# compilation/long-form/junk markers in the RAW title — normalize_title
+# strips most of these words, so title-dedup can't catch them; a direct
+# scan can. Matched on word boundaries so 'slowed' doesn't eat 'Unslowed'
+# and 'reacts' doesn't eat 'Overreaction'. NOTE: no 'best of' here —
+# 'Best of You' / 'The Best of Me' are real songs; those compilations
+# always run 45+ min and the duration check catches them instead.
+_COMPILATION_RE = re.compile(
+    r"\b(full album|greatest hits|complete collection|compilation|"
+    r"mega mix|1 hour|2 hours|playlist|top 100|top 50|top 20|"
+    r"full show|full concert|documentary|interview|podcast|"
+    r"reaction|reacts|nightcore|slowed|sped up|8d audio)\b",
+    re.I,
+)
+
+
+def is_compilation(title: str, duration_s: float = 0) -> bool:
+    """True for long-form or junk YouTube uploads that don't belong in a
+    radio queue: 'Greatest Hits (Full Album)', hour-long mixes, DJ sets,
+    documentaries, reaction videos, nightcore edits. Either the title
+    advertises it, or it runs past 15 minutes (a long live jam is ~12
+    min; anything past 15 is a mix, a show, or a compilation)."""
+    if _COMPILATION_RE.search(title or ""):
+        return True
+    if duration_s and duration_s > 900:
+        return True
     return False
 
 
