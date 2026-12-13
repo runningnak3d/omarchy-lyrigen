@@ -404,6 +404,13 @@ class MpvPlayer:
     def _auto_fill_inner(self) -> None:
         if self._syncing or not self.cfg.radio:
             return
+        # empty fill-context = user cleared the queue (queue_clear
+        # resets the context). Don't auto-fill from nothing — the
+        # idle event after a clear was filling the queue with
+        # "similar" tracks before the user's next search landed.
+        ctx = self.library.fill_context()
+        if not ctx:
+            return
 
         # what's already in the queue + recently played — normalized
         # titles, so live versions and remasters of the same song dedup
