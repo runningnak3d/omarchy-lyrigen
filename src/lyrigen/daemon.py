@@ -526,8 +526,12 @@ class LyrigenHandler(BaseHTTPRequestHandler):
             added = 0
             for t in tracks:
                 norm = sources.normalize_title(t.get("title", ""))
+                title_lower = (t.get("title", "") or "").lower()
                 if (t["id"] != seed_id
                         and t.get("artist", "").lower() != artist.lower()
+                        # reject compilations/covers whose title mentions
+                        # the seed artist (greatest hits, best of, etc.)
+                        and (not artist.lower() or artist.lower() not in title_lower)
                         and not sources.is_title_duplicate(norm, all_norms)):
                     all_norms.add(norm)
                     t["similar_source"] = source

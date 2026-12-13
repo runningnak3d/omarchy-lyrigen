@@ -494,53 +494,69 @@ class MpvPlayer:
             out = []
             for t in candidates:
                 norm = sources.normalize_title(t.get("title", ""))
+                title_lower = (t.get("title", "") or "").lower()
+                artist_lower = (t.get("artist", "") or "").lower()
+                seed_lower = current_artist.lower()
                 if (t["id"] not in known_ids
-                        and t.get("artist", "").lower() != current_artist.lower()
+                        and artist_lower != seed_lower
+                        # also reject compilations and covers whose TITLE
+                        # mentions the seed artist ("Best Of", "Greatest
+                        # Hits", live albums by the same artist)
+                        and (not seed_lower or seed_lower not in title_lower)
                         and not sources.is_title_duplicate(norm, existing_norms)):
                     existing_norms.add(norm)
                     t["fill_source"] = source
                     out.append(t)
             return out
 
-        # 1. co-listening: the strongest 'similar' signal
+        # 1. co-listening: take ONE track from each of up to 2 different
+        #    co-listened artists (variety, not artist-piles)
+        collected: list[dict] = []
         co_artists = self.library.co_listening_artists(current_artist)
         for co in co_artists[:2]:
+            if len(collected) >= 2:
+                break
             try:
                 found = sources.search(self.cfg, f"{co} songs", limit=4)
-                tracks = try_add(found[:2], f"co-listen: {co}")
+                tracks = try_add(found[:3], f"co-listen: {co}")
                 if tracks:
-                    return tracks
+                    collected.extend(tracks[:1])   # one per co-artist
             except Exception:  # noqa: BLE001
                 continue
 
-        # 2. genre search: "{artist} similar" returns other artists
-        if current_artist:
+        # 2. genre search: one more track from a different vein
+        if len(collected) < 3 and current_artist:
             try:
                 found = sources.search(self.cfg,
-                                       f"{current_artist} similar", limit=6)
+                                       f"{current_artist} similar", limit=8)
                 tracks = try_add(found, f"similar: {current_artist}")
                 if tracks:
-                    return tracks[:2]
+                    collected.extend(tracks[:1])   # one from genre-mates
             except Exception:  # noqa: BLE001
                 pass
 
-        # 3. vibe-matching station
-        try:
-            cats = self.library.suggest_categories(current_artist)
-            stations = [s for s in self.library.stations()
-                        if s.get("category") in cats]
-            if stations:
-                fill_count = int(self.library.get_meta("fill_count", "0"))
-                station = stations[fill_count % len(stations)]
-                resolved = sources.station_tracks(self.cfg, station["id"])
-                tracks = try_add(resolved[:6], station["title"])
-                if tracks:
-                    self.library.set_fill_context(
-                        {"type": "station", "id": station["id"],
-                         "title": station["title"]})
-                    return tracks[:3]
-        except Exception:  # noqa: BLE001
-            pass
+        # 3. vibe-matching station: one more from the station well
+        if len(collected) < 3:
+            try:
+                cats = self.library.suggest_categories(current_artist)
+                stations = [s for s in self.library.stations()
+                            if s.get("category") in cats]
+                if stations:
+                    fill_count = int(self.library.get_meta("fill_count", "0"))
+                    station = stations[fill_count % len(stations)]
+                    resolved = sources.station_tracks(self.cfg, station["id"])
+                    tracks = try_add(resolved[:6], station["title"])
+                    if tracks:
+                        collected.extend(tracks[:1])
+                        # switch to station context for future fills
+                        self.library.set_fill_context(
+                            {"type": "station", "id": station["id"],
+                             "title": station["title"]})
+            except Exception:  # noqa: BLE001
+                pass
+
+        if collected:
+            return collected
 
         # 4. top artists rotation (broad diversity)
         top = [a["artist"] for a in self.library.top_artists(limit=10)
