@@ -166,12 +166,20 @@ class LyrigenHandler(BaseHTTPRequestHandler):
             if not query:
                 self._send_json(400, {"error": "q required"})
                 return
-            results = sources.search(self.cfg, query, limit=15)
-            for r in results:   # library context for the UI
+            page = max(0, int(arg("page") or "0"))
+            per_page = 15
+            # page 0 = results 1-15, page 1 = results 16-30, etc.
+            # fetch (page+1)*per_page results, return only the page's slice
+            total_needed = (page + 1) * per_page
+            results = sources.search(self.cfg, query, limit=total_needed)
+            start = page * per_page
+            page_results = results[start:start + per_page]
+            for r in page_results:   # library context for the UI
                 t = self.library.track(r["id"])
                 r["in_library"] = bool(t)
                 r["favorite"] = bool(t and t["favorite"])
-            self._send_json(200, {"results": results})
+            self._send_json(200, {"results": page_results, "page": page,
+                                  "has_more": len(results) > start + per_page})
         elif route == "duration":
             url = arg("url")
             if not url.startswith(("http://", "https://")):
@@ -507,13 +515,16 @@ class LyrigenHandler(BaseHTTPRequestHandler):
     # ---------------- playback ----------------
 
     def _handle_similar(self, data: dict) -> None:
-        """POST /api/similar {artist, title, id} -> {tracks: [...]}
+        """POST /api/similar {artist, title, id, exclude_ids?} -> {tracks: [...]}
 
         Genre-based discovery via co-listening, genre search, stations,
-        and top artists. Seed artist excluded from results."""
+        and top artists. Seed artist excluded from results. exclude_ids
+        lets the client request MORE results (each page excludes what's
+        already shown)."""
         artist = str(data.get("artist") or "")
         title = str(data.get("title") or "")
         seed_id = str(data.get("id") or "")
+        exclude_ids = set(str(x) for x in (data.get("exclude_ids") or []))
         if not title and not artist:
             self._send_json(400, {"error": "artist or title required"})
             return
@@ -528,6 +539,7 @@ class LyrigenHandler(BaseHTTPRequestHandler):
                 norm = sources.normalize_title(t.get("title", ""))
                 title_lower = (t.get("title", "") or "").lower()
                 if (t["id"] != seed_id
+                        and t["id"] not in exclude_ids
                         and t.get("artist", "").lower() != artist.lower()
                         # reject compilations/covers whose title mentions
                         # the seed artist (greatest hits, best of, etc.)
@@ -593,6 +605,7 @@ class LyrigenHandler(BaseHTTPRequestHandler):
                 for t in found:
                     norm = sources.normalize_title(t.get("title", ""))
                     if (t["id"] != seed_id
+                        and t["id"] not in exclude_ids
                             and not sources.is_title_duplicate(norm, all_norms)):
                         all_norms.add(norm)
                         out.append(t)
