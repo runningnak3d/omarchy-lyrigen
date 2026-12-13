@@ -484,10 +484,15 @@ class LyrigenHandler(BaseHTTPRequestHandler):
     def _handle_similar(self, data: dict) -> None:
         """POST /api/similar {artist, title, id} -> {tracks: [...]}
 
-        Given a seed track (the top search result), find similar but
-        DIFFERENT songs: other tracks by the same artist (title-deduped
-        against the seed), songs by other top-played artists, and a
-        station track if the pool runs thin. All deduped."""
+        Genre-based discovery, not artist-echo. Given a seed track:
+        1. co-listening: artists played in temporal proximity to the
+           seed artist in YOUR history (the strongest signal)
+        2. genre search: YouTube's "{artist} similar" returns other
+           artists' music, not the artist's own tracks
+        3. station: curated tracks from a matching-vibe station
+        4. other top artists: broad diversity from the library
+        Only falls back to same-artist if everything else is thin.
+        All title-deduped — no live/remaster variants of the seed."""
         artist = str(data.get("artist") or "")
         title = str(data.get("title") or "")
         seed_id = str(data.get("id") or "")
@@ -499,10 +504,70 @@ class LyrigenHandler(BaseHTTPRequestHandler):
         all_norms = {seed_norm}
         out: list[dict] = []
 
-        # 1. other songs by the same artist (excluding the seed)
-        if artist:
+        def try_add(tracks: list[dict], source: str) -> int:
+            added = 0
+            for t in tracks:
+                norm = sources.normalize_title(t.get("title", ""))
+                if (t["id"] != seed_id
+                        and t.get("artist", "").lower() != artist.lower()
+                        and not sources.is_title_duplicate(norm, all_norms)):
+                    all_norms.add(norm)
+                    t["similar_source"] = source
+                    out.append(t)
+                    added += 1
+            return added
+
+        # 1. co-listening: artists played near this artist in your history
+        co_artists = self._co_listening_artists(artist)
+        for co in co_artists[:2]:
+            if len(out) >= 4:
+                break
             try:
-                found = sources.search(self.cfg, f"{artist} songs", limit=8)
+                found = sources.search(self.cfg, f"{co} songs", limit=4)
+                try_add(found[:2], f"also played: {co}")
+            except Exception:  # noqa: BLE001
+                pass
+
+        # 2. genre search: YouTube returns OTHER artists for this query
+        if len(out) < 4 and artist:
+            try:
+                found = sources.search(self.cfg, f"{artist} similar", limit=8)
+                # exclude same-artist results — we want genre-mates
+                try_add(found, "similar to " + artist)
+            except Exception:  # noqa: BLE001
+                pass
+
+        # 3. station: curated genre-mates from a vibe-matching station
+        if len(out) < 4:
+            try:
+                import random
+                # pick stations that feel adjacent to the seed
+                cats = self._suggest_categories(artist)
+                stations = [s for s in self.library.stations()
+                            if s.get("category") in cats] or self.library.stations()
+                if stations:
+                    station = random.choice(stations[:8])
+                    resolved = sources.station_tracks(self.cfg, station["id"])
+                    try_add(resolved[:6], station["title"])
+            except Exception:  # noqa: BLE001
+                pass
+
+        # 4. other top-played artists (broad diversity)
+        if len(out) < 4:
+            try:
+                top = [a["artist"] for a in self.library.top_artists(limit=8)
+                       if a["artist"] and a["artist"] != artist][:2]
+                for other in top:
+                    found = sources.search(self.cfg, f"{other} songs", limit=3)
+                    try_add(found[:2], f"you listen to {other}")
+            except Exception:  # noqa: BLE001
+                pass
+
+        # 5. last resort: same artist (at least the title-dedup prevents
+        #    live/remaster variants of the seed)
+        if not out and artist:
+            try:
+                found = sources.search(self.cfg, f"{artist} songs", limit=6)
                 for t in found:
                     norm = sources.normalize_title(t.get("title", ""))
                     if (t["id"] != seed_id
@@ -514,46 +579,6 @@ class LyrigenHandler(BaseHTTPRequestHandler):
             except Exception:  # noqa: BLE001
                 pass
 
-        # 2. songs by other top-played artists (diversity)
-        try:
-            top = [a["artist"] for a in self.library.top_artists(limit=8)
-                   if a["artist"] and a["artist"] != artist][:2]
-            for other in top:
-                found = sources.search(self.cfg, f"{other} songs", limit=3)
-                for t in found[:2]:
-                    norm = sources.normalize_title(t.get("title", ""))
-                    if not sources.is_title_duplicate(norm, all_norms):
-                        all_norms.add(norm)
-                        t["similar_source"] = other
-                        out.append(t)
-                        if len(out) >= 5:
-                            break
-                if len(out) >= 5:
-                    break
-        except Exception:  # noqa: BLE001
-            pass
-
-        # 3. station track if the pool is thin
-        if len(out) < 3:
-            try:
-                import random
-                stations = [s for s in self.library.stations()
-                            if s.get("category") in ("Today", "Pop / Indie",
-                                                     "Rock", "R&B / Soul")]
-                if stations:
-                    station = random.choice(stations)
-                    resolved = sources.station_tracks(self.cfg, station["id"])
-                    for t in resolved[:4]:
-                        norm = sources.normalize_title(t.get("title", ""))
-                        if not sources.is_title_duplicate(norm, all_norms):
-                            all_norms.add(norm)
-                            t["similar_source"] = station["title"]
-                            out.append(t)
-                            if len(out) >= 6:
-                                break
-            except Exception:  # noqa: BLE001
-                pass
-
         # mark library presence for the UI
         for t in out:
             known = self.library.track(t["id"])
@@ -561,6 +586,56 @@ class LyrigenHandler(BaseHTTPRequestHandler):
             t["favorite"] = bool(known and known["favorite"])
 
         self._send_json(200, {"tracks": out[:6]})
+
+    def _co_listening_artists(self, artist: str) -> list[str]:
+        """Artists played in temporal proximity to the given artist in
+        the play history — the strongest 'similar' signal we have."""
+        if not artist:
+            return []
+        try:
+            rows = self.library._query(
+                """SELECT DISTINCT t2.artist, COUNT(*) AS proximity
+                     FROM plays p1
+                          JOIN tracks t1 ON t1.id = p1.track_id
+                          JOIN plays p2 ON ABS(p2.id - p1.id) <= 10
+                                       AND p2.id != p1.id
+                          JOIN tracks t2 ON t2.id = p2.track_id
+                    WHERE LOWER(t1.artist) = LOWER(?)
+                      AND t2.artist != ''
+                      AND LOWER(t2.artist) != LOWER(?)
+                    GROUP BY t2.artist
+                    ORDER BY proximity DESC
+                    LIMIT 4""",
+                (artist, artist))
+            return [r["artist"] for r in rows if r["artist"]]
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _suggest_categories(self, artist: str) -> list[str]:
+        """Rough vibe match: categories whose station titles or the
+        artist's own track titles share words with the artist's name
+        or the 'Today' defaults."""
+        defaults = ["Today", "Pop / Indie", "Rock", "R&B / Soul"]
+        if not artist:
+            return defaults
+        # check if the artist's tracks appear in any station's resolved
+        # tracks — the category of that station is their vibe
+        try:
+            artist_lower = artist.lower()
+            rows = self.library._query(
+                """SELECT DISTINCT s.category
+                     FROM station_tracks st
+                          JOIN stations s ON s.id = st.station_id
+                          JOIN tracks t ON t.id = st.track_id
+                    WHERE LOWER(t.artist) = LOWER(?)
+                      AND s.category != ''""",
+                (artist,))
+            cats = [r["category"] for r in rows]
+            if cats:
+                return cats[:3]
+        except Exception:  # noqa: BLE001
+            pass
+        return defaults
 
     def _handle_play(self, data: dict) -> None:
         """Play by url/query/track_id through the library. Routing honors
