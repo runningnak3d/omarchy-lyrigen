@@ -328,6 +328,16 @@ class MpvPlayer:
         except PlayerError:
             pass
 
+    def jump_to(self, position: int) -> None:
+        """Jump playback to the given queue position (click-to-play in
+        the queue view)."""
+        ids = self.library.queue()
+        if 0 <= position < len(ids):
+            try:
+                self.command("playlist_play_index", position)
+            except PlayerError:
+                pass
+
     def set_video(self, on: bool) -> None:
         self.library.set_meta("video_mode", "1" if on else "0")
         self._set_video_format()

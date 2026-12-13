@@ -418,6 +418,8 @@ class LyrigenHandler(BaseHTTPRequestHandler):
                     self._send_json(400, {"error": "new_position required"})
                     return
                 self.player.queue_move(position, new_position)
+            elif op == "jump":
+                self.player.jump_to(position)
             else:
                 self._send_json(400, {"error": "op must be move|remove"})
                 return
