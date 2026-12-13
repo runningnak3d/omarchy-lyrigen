@@ -51,6 +51,7 @@ class MpvPlayer:
         self._req = 0
         self._current_track: dict | None = None
         self._syncing = False
+        self._filling = False   # auto-fill mutex — concurrent events race
 
     # ---------------- lifecycle ----------------
 
@@ -380,7 +381,17 @@ class MpvPlayer:
         Radio behavior: dedup by normalized title (no live/remaster
         repeats), and diversify — the artist context pulls from OTHER
         top artists, stations, and genre seeds, not just the current
-        artist on repeat."""
+        artist on repeat. Guarded by a mutex — concurrent track-start
+        events can race and double-fill."""
+        if self._syncing or not self.cfg.radio or self._filling:
+            return
+        self._filling = True
+        try:
+            self._auto_fill_inner()
+        finally:
+            self._filling = False
+
+    def _auto_fill_inner(self) -> None:
         if self._syncing or not self.cfg.radio:
             return
 
@@ -457,67 +468,93 @@ class MpvPlayer:
 
     def _diversified_fill(self, ctx: dict, existing_norms: set[str],
                           known_ids: set[str]) -> list[dict]:
-        """The artist-context radio: mix seeds from other top artists,
-        a matching station, and only then the current artist — always
-        filtered by title dedup. Returns up to 3 tracks."""
+        """The artist-context radio: genre-aware discovery, same pipeline
+        as the search's 'similar songs' pane:
+        1. co-listening: artists played near the current artist
+        2. genre search: YouTube's '{artist} similar' (other artists)
+        3. vibe-matching station
+        4. top artists rotation (broad diversity)
+        5. current artist (last resort, title-deduped)
+        All filtered through title dedup; seed artist excluded from
+        non-last-resort sources."""
         current_artist = (ctx.get("artist") or
                           (self._current_track or {}).get("artist") or "")
 
-        # seed pool: OTHER top-played artists first (diversity), then
-        # the current artist (familiar), then stations
-        top = [a["artist"] for a in self.library.top_artists(limit=10)
-               if a["artist"] and a["artist"] != current_artist]
-        # shuffle-ish: rotate the list so each fill draws a different artist
-        if top:
-            fill_count = self.library.get_meta("fill_count", "0")
-            try:
-                fill_count = int(fill_count)
-            except ValueError:
-                fill_count = 0
-            self.library.set_meta("fill_count", str(fill_count + 1))
-            if top:
-                pick = top[fill_count % len(top)]
-                top = [pick] + [a for a in top if a != pick]
+        def try_add(candidates: list[dict], source: str) -> list[dict]:
+            out = []
+            for t in candidates:
+                norm = sources.normalize_title(t.get("title", ""))
+                if (t["id"] not in known_ids
+                        and t.get("artist", "").lower() != current_artist.lower()
+                        and not sources.is_title_duplicate(norm, existing_norms)):
+                    existing_norms.add(norm)
+                    t["fill_source"] = source
+                    out.append(t)
+            return out
 
-        # try each seed until we get enough unique tracks
-        for seed in top[:3]:
+        # 1. co-listening: the strongest 'similar' signal
+        co_artists = self.library.co_listening_artists(current_artist)
+        for co in co_artists[:2]:
             try:
-                results = sources.search(self.cfg, f"{seed} songs", limit=6)
-                fresh = [t for t in results if t["id"] not in known_ids]
-                tracks = self._filter_unique(fresh, existing_norms)[:2]
+                found = sources.search(self.cfg, f"{co} songs", limit=4)
+                tracks = try_add(found[:2], f"co-listen: {co}")
                 if tracks:
                     return tracks
             except Exception:  # noqa: BLE001
                 continue
 
-        # station fallback: pick a "Today"/genre station and pull tracks
-        try:
-            stations = [s for s in self.library.stations()
-                        if s.get("category") in ("Today", "Pop / Indie",
-                                                 "Rock", "R&B / Soul")]
-            if stations:
-                station = stations[
-                    int(self.library.get_meta("fill_count", "0")) % len(stations)]
-                resolved = sources.station_tracks(self.cfg, station["id"])
-                fresh = [t for t in resolved if t["id"] not in known_ids]
-                tracks = self._filter_unique(fresh, existing_norms)[:3]
+        # 2. genre search: "{artist} similar" returns other artists
+        if current_artist:
+            try:
+                found = sources.search(self.cfg,
+                                       f"{current_artist} similar", limit=6)
+                tracks = try_add(found, f"similar: {current_artist}")
                 if tracks:
-                    # switch the context — the station is now the source
+                    return tracks[:2]
+            except Exception:  # noqa: BLE001
+                pass
+
+        # 3. vibe-matching station
+        try:
+            cats = self.library.suggest_categories(current_artist)
+            stations = [s for s in self.library.stations()
+                        if s.get("category") in cats]
+            if stations:
+                fill_count = int(self.library.get_meta("fill_count", "0"))
+                station = stations[fill_count % len(stations)]
+                resolved = sources.station_tracks(self.cfg, station["id"])
+                tracks = try_add(resolved[:6], station["title"])
+                if tracks:
                     self.library.set_fill_context(
                         {"type": "station", "id": station["id"],
                          "title": station["title"]})
-                    return tracks
+                    return tracks[:3]
         except Exception:  # noqa: BLE001
             pass
 
-        # last resort: the current artist (with dedup — at least no
-        # live-version repeats)
+        # 4. top artists rotation (broad diversity)
+        top = [a["artist"] for a in self.library.top_artists(limit=10)
+               if a["artist"] and a["artist"] != current_artist]
+        if top:
+            fill_count = int(self.library.get_meta("fill_count", "0"))
+            self.library.set_meta("fill_count", str(fill_count + 1))
+            pick = top[fill_count % len(top)]
+            try:
+                found = sources.search(self.cfg, f"{pick} songs", limit=4)
+                tracks = try_add(found[:2], f"top: {pick}")
+                if tracks:
+                    return tracks
+            except Exception:  # noqa: BLE001
+                pass
+
+        # 5. last resort: current artist (title-deduped)
         if current_artist:
             try:
-                results = sources.search(
+                found = sources.search(
                     self.cfg, f"{current_artist} songs", limit=6)
-                fresh = [t for t in results if t["id"] not in known_ids]
-                return self._filter_unique(fresh, existing_norms)[:2]
+                return self._filter_unique(
+                    [t for t in found if t["id"] not in known_ids],
+                    existing_norms)[:2]
             except Exception:  # noqa: BLE001
                 pass
         return []

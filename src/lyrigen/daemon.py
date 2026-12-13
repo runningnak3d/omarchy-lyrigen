@@ -484,15 +484,8 @@ class LyrigenHandler(BaseHTTPRequestHandler):
     def _handle_similar(self, data: dict) -> None:
         """POST /api/similar {artist, title, id} -> {tracks: [...]}
 
-        Genre-based discovery, not artist-echo. Given a seed track:
-        1. co-listening: artists played in temporal proximity to the
-           seed artist in YOUR history (the strongest signal)
-        2. genre search: YouTube's "{artist} similar" returns other
-           artists' music, not the artist's own tracks
-        3. station: curated tracks from a matching-vibe station
-        4. other top artists: broad diversity from the library
-        Only falls back to same-artist if everything else is thin.
-        All title-deduped — no live/remaster variants of the seed."""
+        Genre-based discovery via co-listening, genre search, stations,
+        and top artists. Seed artist excluded from results."""
         artist = str(data.get("artist") or "")
         title = str(data.get("title") or "")
         seed_id = str(data.get("id") or "")
@@ -518,7 +511,7 @@ class LyrigenHandler(BaseHTTPRequestHandler):
             return added
 
         # 1. co-listening: artists played near this artist in your history
-        co_artists = self._co_listening_artists(artist)
+        co_artists = self.library.co_listening_artists(artist)
         for co in co_artists[:2]:
             if len(out) >= 4:
                 break
@@ -542,7 +535,7 @@ class LyrigenHandler(BaseHTTPRequestHandler):
             try:
                 import random
                 # pick stations that feel adjacent to the seed
-                cats = self._suggest_categories(artist)
+                cats = self.library.suggest_categories(artist)
                 stations = [s for s in self.library.stations()
                             if s.get("category") in cats] or self.library.stations()
                 if stations:
@@ -586,56 +579,6 @@ class LyrigenHandler(BaseHTTPRequestHandler):
             t["favorite"] = bool(known and known["favorite"])
 
         self._send_json(200, {"tracks": out[:6]})
-
-    def _co_listening_artists(self, artist: str) -> list[str]:
-        """Artists played in temporal proximity to the given artist in
-        the play history — the strongest 'similar' signal we have."""
-        if not artist:
-            return []
-        try:
-            rows = self.library._query(
-                """SELECT DISTINCT t2.artist, COUNT(*) AS proximity
-                     FROM plays p1
-                          JOIN tracks t1 ON t1.id = p1.track_id
-                          JOIN plays p2 ON ABS(p2.id - p1.id) <= 10
-                                       AND p2.id != p1.id
-                          JOIN tracks t2 ON t2.id = p2.track_id
-                    WHERE LOWER(t1.artist) = LOWER(?)
-                      AND t2.artist != ''
-                      AND LOWER(t2.artist) != LOWER(?)
-                    GROUP BY t2.artist
-                    ORDER BY proximity DESC
-                    LIMIT 4""",
-                (artist, artist))
-            return [r["artist"] for r in rows if r["artist"]]
-        except Exception:  # noqa: BLE001
-            return []
-
-    def _suggest_categories(self, artist: str) -> list[str]:
-        """Rough vibe match: categories whose station titles or the
-        artist's own track titles share words with the artist's name
-        or the 'Today' defaults."""
-        defaults = ["Today", "Pop / Indie", "Rock", "R&B / Soul"]
-        if not artist:
-            return defaults
-        # check if the artist's tracks appear in any station's resolved
-        # tracks — the category of that station is their vibe
-        try:
-            artist_lower = artist.lower()
-            rows = self.library._query(
-                """SELECT DISTINCT s.category
-                     FROM station_tracks st
-                          JOIN stations s ON s.id = st.station_id
-                          JOIN tracks t ON t.id = st.track_id
-                    WHERE LOWER(t.artist) = LOWER(?)
-                      AND s.category != ''""",
-                (artist,))
-            cats = [r["category"] for r in rows]
-            if cats:
-                return cats[:3]
-        except Exception:  # noqa: BLE001
-            pass
-        return defaults
 
     def _handle_play(self, data: dict) -> None:
         """Play by url/query/track_id through the library. Routing honors

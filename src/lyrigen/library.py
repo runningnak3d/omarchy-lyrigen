@@ -191,6 +191,52 @@ class Library:
             (limit,),
         )
 
+    def co_listening_artists(self, artist: str) -> list[str]:
+        """Artists played in temporal proximity (±10 plays) to the given
+        artist in the play history — the strongest 'similar' signal."""
+        if not artist:
+            return []
+        try:
+            rows = self._query(
+                """SELECT DISTINCT t2.artist, COUNT(*) AS proximity
+                     FROM plays p1
+                          JOIN tracks t1 ON t1.id = p1.track_id
+                          JOIN plays p2 ON ABS(p2.id - p1.id) <= 10
+                                       AND p2.id != p1.id
+                          JOIN tracks t2 ON t2.id = p2.track_id
+                    WHERE LOWER(t1.artist) = LOWER(?)
+                      AND t2.artist != ''
+                      AND LOWER(t2.artist) != LOWER(?)
+                    GROUP BY t2.artist
+                    ORDER BY proximity DESC
+                    LIMIT 4""",
+                (artist, artist))
+            return [r["artist"] for r in rows if r["artist"]]
+        except Exception:  # noqa: BLE001
+            return []
+
+    def suggest_categories(self, artist: str) -> list[str]:
+        """Station categories matching the artist's vibe — looked up
+        from which stations contain the artist's tracks."""
+        defaults = ["Today", "Pop / Indie", "Rock", "R&B / Soul"]
+        if not artist:
+            return defaults
+        try:
+            rows = self._query(
+                """SELECT DISTINCT s.category
+                     FROM station_tracks st
+                          JOIN stations s ON s.id = st.station_id
+                          JOIN tracks t ON t.id = st.track_id
+                    WHERE LOWER(t.artist) = LOWER(?)
+                      AND s.category != ''""",
+                (artist,))
+            cats = [r["category"] for r in rows]
+            if cats:
+                return cats[:3]
+        except Exception:  # noqa: BLE001
+            pass
+        return defaults
+
     # ---------------- queue ----------------
 
     def queue(self) -> list[str]:
