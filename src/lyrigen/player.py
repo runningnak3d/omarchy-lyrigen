@@ -120,6 +120,14 @@ class MpvPlayer:
         while self._sock is not None:
             try:
                 chunk = self._sock.recv(65536)
+            except TimeoutError:
+                # idle, not dead: mpv sends nothing while playback is
+                # quiet, and with the player window closed there is no
+                # poll traffic at all. The 10s recv timeout fires on
+                # every quiet stretch — treating it as death made the
+                # recovery close the VIDEO WINDOW ~10s after the
+                # player closed (recovery defaults video off).
+                continue
             except OSError:
                 died_playing = self._last_pos is not None
                 break
@@ -147,6 +155,7 @@ class MpvPlayer:
         """mpv died while music was playing. Restart the unit and resume
         the queue at the track that was on — _rehydrate honors
         _resume_idx so the queue replays from there, not from the top."""
+        print("[lyrigen] mpv died while playing — recovering the queue")
         ids = self.library.queue()
         pos = self._last_pos
         self._last_pos = None
