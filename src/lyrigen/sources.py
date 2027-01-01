@@ -14,6 +14,8 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import threading
+import time
 import urllib.request
 from pathlib import Path
 
@@ -28,13 +30,41 @@ class SourceError(RuntimeError):
     pass
 
 
+# process-wide yt-dlp discipline: one invocation at a time, spaced out,
+# with a cooldown when YouTube trips bot detection. Hours of test
+# hammering escalated the soft throttle (17-33s fetches) into hard
+# "Sign in to confirm you're not a bot" failures — this keeps normal
+# listening (fills, prefetches, swaps) under the trip wire.
+_YTDL_LOCK = threading.Lock()
+_YTDL_LAST = [0.0]
+_YTDL_MIN_GAP = 1.2          # seconds between invocations
+_YTDL_BLOCK_UNTIL = [0.0]
+_YTDL_BLOCK_SECONDS = 120
+
+
 def _ytdl(cfg: Config, args: list[str], timeout: int = 120) -> str:
+    now = time.monotonic()
+    if now < _YTDL_BLOCK_UNTIL[0]:
+        raise SourceError(
+            f"YouTube bot-block cooldown — retry in "
+            f"{int(_YTDL_BLOCK_UNTIL[0] - now) + 1}s")
+    with _YTDL_LOCK:
+        gap = time.monotonic() - _YTDL_LAST[0]
+        if gap < _YTDL_MIN_GAP:
+            time.sleep(_YTDL_MIN_GAP - gap)
+        _YTDL_LAST[0] = time.monotonic()
     proc = subprocess.run(
         [cfg.yt_dlp, *args], capture_output=True, text=True, timeout=timeout
     )
     if proc.returncode != 0:
         detail = (proc.stderr or "").strip().splitlines()
-        raise SourceError(detail[-1] if detail else "yt-dlp failed")
+        msg = detail[-1] if detail else "yt-dlp failed"
+        if "confirm you" in msg.lower() or "not a bot" in msg.lower():
+            _YTDL_BLOCK_UNTIL[0] = time.monotonic() + _YTDL_BLOCK_SECONDS
+            raise SourceError(
+                "YouTube bot-block — cooling down "
+                f"{_YTDL_BLOCK_SECONDS}s (all fetches degraded)")
+        raise SourceError(msg)
     return proc.stdout
 
 
@@ -337,28 +367,74 @@ def swap_ok(candidate: dict, artist: str, title_norm: str,
     return True
 
 
+def is_real_video(track: dict) -> bool:
+    """Hard signal only: a VEVO channel is a real video upload. TITLE
+    markers ('official music video') are NOT trusted here — a meme
+    re-upload borrowed that exact title and the pixel-verify skipped
+    it. Titles are a RANKING signal (video_score), never a
+    verification."""
+    return "vevo" in (track.get("channel") or "").lower()
+
+
+def video_score(candidate: dict) -> int:
+    """Preference rank for real-video candidates: the official music
+    video beats fan upscales and bare uploads."""
+    t = (candidate.get("title") or "").lower()
+    ch = (candidate.get("channel") or "").lower()
+    score = 0
+    if "official music video" in t:
+        score += 4
+    if "official video" in t:
+        score += 3
+    if "vevo" in ch:
+        score += 3
+    if "official" in t:
+        score += 1
+    if "4k" in t or "uhd" in t:
+        score += 1
+    if "hd" in t:
+        score += 1
+    return score
+
+
 def find_real_video(cfg: Config, artist: str, title: str,
                     orig_duration: float = 0,
-                    exclude_id: str = "") -> dict | None:
-    """Search for a real-video upload of the same song (for static-cover
-    'Topic' uploads): '{artist} {title} video', first candidate that
-    passes swap_ok wins."""
-    query = " ".join(x for x in (artist, title, "video") if x)
+                    exclude_id: str = "") -> list[dict]:
+    """Real-video uploads of the same song, RANKED (official-video
+    markers first): for static-cover 'Topic' uploads and unmarked fan
+    uploads. The caller tries them in order and keeps the one that is
+    actually moving footage — titles lie, pixels don't. A FAILED
+    search (throttle, bot-block) propagates: callers must not cache
+    "no video exists" for a lookup that never ran."""
+    # the stored title may carry junk ('4K UHD! (official music video
+    # Upscaled...)') — strip bracket groups before searching, or the
+    # query turns noisy and ranks lyric videos over the real MV
+    clean_title = _BRACKET_JUNK.sub(" ", title or "").strip()
+    query = " ".join(x for x in (artist, clean_title, "video") if x)
     if not query.strip():
-        return None
+        return []
     title_norm = normalize_title(title)
-    try:
-        found = search(cfg, query, limit=6)
-    except Exception:  # noqa: BLE001 — best effort
-        return None
+    found = search(cfg, query, limit=8)
+    if len(found) < 3:
+        # thin results: the plain song query often surfaces uploads the
+        # '... video' query missed
+        try:
+            plain = " ".join(x for x in (artist, title) if x)
+            found = found + [c for c in search(cfg, plain, limit=6)
+                             if c.get("id") not in
+                             {f.get("id") for f in found}]
+        except Exception:  # noqa: BLE001 — best effort
+            pass
+    passing: list[tuple[int, dict]] = []
     for c in found:
         if exclude_id and c.get("id") == exclude_id:
             continue
         artist2, title2 = split_artist(c.get("title") or "")
         c["artist"], c["title"] = artist2 or artist, title2 or title
         if swap_ok(c, artist, title_norm, orig_duration):
-            return c
-    return None
+            passing.append((video_score(c), c))
+    passing.sort(key=lambda p: p[0], reverse=True)
+    return [c for _, c in passing]
 
 
 def track_year(title: str) -> int | None:

@@ -343,6 +343,37 @@ class MpvPlayer:
         (strict artist radio) instead of DNA-mixed variety."""
         if not tracks:
             return
+        if not append and self.video_on():
+            # video mode: art-track uploads ('- Topic' channels, or
+            # unknown channels from flat searches) become their
+            # real-video upload of the same song — the queue should
+            # hold the playable video, not a still image
+            searches = 0
+            swapped: list[dict] = []
+            for t in tracks:
+                if sources.is_real_video(t):
+                    swapped.append(t)   # already a real video upload
+                    continue
+                cands = None
+                if searches < 4:
+                    try:
+                        cands, did_search = self._real_video_for(t)
+                        if did_search:
+                            searches += 1
+                    except Exception:  # noqa: BLE001 — garnish
+                        cands = None
+                if cands:
+                    best = cands[0]
+                    t = dict(t)
+                    t["id"] = best["id"]
+                    t["duration_s"] = (best.get("duration_s")
+                                       or t.get("duration_s"))
+                    t["thumbnail"] = (best.get("thumbnail")
+                                      or t.get("thumbnail"))
+                    t["channel"] = best.get("channel") or ""
+                    t["fill_source"] = (t.get("fill_source") or "play") + "+mv"
+                swapped.append(t)
+            tracks = swapped
         for t in tracks:
             self.library.upsert_track(t)
         if append:
@@ -462,13 +493,14 @@ class MpvPlayer:
             cur = self._current_track or {}
             channel = (cur.get("channel") or "").strip()
             swap_pending = False
-            if on and cur.get("id") and (
-                    not channel or sources.is_topic_channel(channel)):
-                # static-cover upload: a real-video upload of the SAME
-                # song replaces it ASYNC — a synchronous loadfile here
+            if on and cur.get("id") and not sources.is_real_video(cur):
+                # static-cover / unmarked upload: candidate real-video
+                # uploads replace it ASYNC — a synchronous loadfile here
                 # races the in-flight load's yt-dlp resolution, which
                 # can win and overwrite the swap. The thread waits for
-                # the current load to settle, swaps, and VERIFIES.
+                # the current load to settle, tries candidates in rank
+                # order, and keeps the one that is ACTUALLY MOVING
+                # FOOTAGE (frame-diff on the mpv window — titles lie).
                 threading.Thread(target=self._swap_load_thread,
                                  args=(cur,), daemon=True).start()
                 swap_pending = True
@@ -490,23 +522,68 @@ class MpvPlayer:
         except PlayerError:
             pass
 
-    def _swap_load_thread(self, cur: dict) -> None:
-        """Load the real-video upload of a static-cover track, AFTER the
-        in-flight load settles, and verify the switch actually happened
-        (one retry — a superseded loadfile is silent at the mpv level)."""
+    def _grab_frame_diff(self) -> float | None:
+        """Mean abs pixel diff between two grabs of the mpv window ~2.5s
+        apart. Static cover ~ 0; real footage >> 3. None = unmeasurable
+        (no display access, no window)."""
         try:
-            mv, _did = self._real_video_for(cur)   # may search; cached after
-        except Exception:  # noqa: BLE001 — garnish
-            mv = None
-        if not mv:
+            clients = subprocess.run(["hyprctl", "clients", "-j"],
+                                     capture_output=True, text=True,
+                                     timeout=6).stdout
+            geom = None
+            for c in json.loads(clients):
+                if (c.get("class") or "").lower() == "mpv":
+                    at, sz = c["at"], c["size"]
+                    geom = f"{at[0]},{at[1]} {sz[0]}x{sz[1]}"
+                    break
+            if not geom:
+                return None
+
+            def grab(path: str) -> bytes:
+                subprocess.run(["grim", "-g", geom, path],
+                               capture_output=True, timeout=10)
+                return subprocess.run(
+                    ["ffmpeg", "-loglevel", "error", "-i", path,
+                     "-vf", "scale=32:18", "-f", "rawvideo",
+                     "-pix_fmt", "gray", "-"],
+                    capture_output=True, timeout=10).stdout
+
+            f1 = grab("/tmp/opencode/lyrigen/vidchk-a.png")
+            time.sleep(2.5)
+            f2 = grab("/tmp/opencode/lyrigen/vidchk-b.png")
+            if not f1 or not f2 or len(f1) != len(f2):
+                return None
+            return sum(abs(a - b) for a, b in zip(f1, f2)) / len(f1)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _swap_load_thread(self, cur: dict) -> None:
+        """Replace a static-cover track with its real-video upload.
+        Candidates load in rank order; after each, the mpv window is
+        frame-diffed — a STILL image means the candidate is another
+        art upload, and the next candidate tries. All static -> the
+        cover stays (honestly: that is all the source has)."""
+        # a track that already PASSED pixel verification recently is
+        # trusted (no re-grab churn on every track start)
+        ok = self.library.get_meta(f"mvok:{cur.get('id')}")
+        try:
+            if ok and time.time() - float(ok.split("|")[-1]) < 60 * 60 * 24 * 30:
+                return
+        except ValueError:
+            pass
+        try:
+            cands, _did = self._real_video_for(cur)  # may search; cached
+        except Exception as exc:  # noqa: BLE001 — garnish
+            print(f"[lyrigen] video swap: candidate search failed "
+                  f"({str(exc)[:80]})")
+            cands = []
+        cands = cands[:3]
+        if not cands:
             return   # no real upload exists — cover stays, honestly
-        url = f"https://www.youtube.com/watch?v={mv['id']}"
-        tail = mv["id"]
         time.sleep(2.0)
         # WAIT for the in-flight load to settle: a loadfile issued while
         # mpv is still resolving another URL loses the race — the old
         # load's yt-dlp callback completes LAST and overwrites the swap.
-        # Settled = playing a resolved file (path set, core-idle false).
         settled = False
         for _ in range(40):
             try:
@@ -519,27 +596,52 @@ class MpvPlayer:
                 pass
             time.sleep(1)
         if not settled:
-            print("[lyrigen] video swap: original load never settled")
+            print("[lyrigen] video swap: playback never settled")
             return
-        for attempt in range(2):
+        for cand in cands:
+            tail = cand["id"]
             try:
                 pos = self.command("get_property", "playback-time") or 0
-                self.command("loadfile", url, "replace", -1,
-                             {"start": str(int(pos))})
-            except PlayerError:
-                time.sleep(2)
+                self.command("loadfile",
+                             f"https://www.youtube.com/watch?v={tail}",
+                             "replace", -1, {"start": str(int(pos))})
+            except PlayerError as exc:
+                print(f"[lyrigen] video swap load failed: {str(exc)[:80]}")
                 continue
-            for _ in range(10):
+            # wait for the candidate to actually load
+            landed = False
+            for _ in range(12):
                 time.sleep(1)
                 try:
                     cur_path = self.command("get_property_string", "path") or ""
                 except PlayerError:
                     cur_path = ""
                 if tail in cur_path:
-                    print(f"[lyrigen] video swap landed: {tail}")
-                    return
-            print(f"[lyrigen] video swap did not stick (attempt {attempt + 1})")
-        print("[lyrigen] video swap gave up — cover stays")
+                    landed = True
+                    break
+            if not landed:
+                continue
+            time.sleep(3)   # let footage play before judging
+            diff = self._grab_frame_diff()
+            if diff is None:
+                # cannot measure (no display) — accept and stop churning
+                self.library.set_meta(
+                    f"mvok:{cur.get('id')}", f"{int(time.time())}")
+                return
+            if diff > 3:
+                self.library.set_meta(
+                    f"mv:{cur.get('id')}", f"{tail}|{int(time.time())}")
+                self.library.set_meta(
+                    f"mvok:{cur.get('id')}", f"{int(time.time())}")
+                print(f"[lyrigen] video swap landed: {tail} "
+                      f"(frame diff {diff:.1f} = real footage)")
+                return
+            print(f"[lyrigen] video swap: candidate {tail} is STATIC "
+                  f"(diff {diff:.2f}) — next")
+        # every candidate is a still image — mark verified-static so
+        # track starts stop re-checking for 30 days
+        self.library.set_meta(f"mvok:{cur.get('id')}", f"{int(time.time())}")
+        print("[lyrigen] video swap: all candidates static — cover stays")
 
     def video_on(self) -> bool:
         return self.library.get_meta("video_mode", "0") == "1"
@@ -738,7 +840,8 @@ class MpvPlayer:
             queue_counts = self._queue_artist_counts()
             picked = sources.quota_pick(
                 strict, n, known_ids, existing_norms,
-                ignore_artist_cap=True, queue_artist_counts=queue_counts)
+                max_per_artist=99, ignore_artist_cap=True,
+                queue_artist_counts=queue_counts)
             for t in picked:
                 t.setdefault("fill_source", f"strict: {seed_group[:20]}")
             if picked:
@@ -906,37 +1009,40 @@ class MpvPlayer:
         except Exception:  # noqa: BLE001 — DNA is garnish, never a crash
             pass
 
-    def _real_video_for(self, track: dict) -> tuple[object, bool]:
-        """A real-video replacement for a static-cover track. Cached in
-        the meta table ('mv:<id>' -> '<mv_id>|<ts>' or '0|<ts>' for
-        none) — the search runs once per track, ever (30-day TTL).
-        Returns (swapped_track_dict_or_None, did_search)."""
+    def _real_video_for(self, track: dict) -> tuple[list[dict], bool]:
+        """Ranked real-video upload candidates for a static-cover track.
+        Cached in the meta table ('mv:<id>' -> 'id1,id2|<ts>' or
+        '0|<ts>' for none) — the search runs once per track (30-day
+        TTL). Returns (ranked_candidates, did_search). The CALLER tries
+        them in order and keeps the one that is actually moving
+        footage — titles lie, pixels don't."""
         tid = track.get("id") or ""
         if not tid:
-            return None, False
+            return [], False
         cached = self.library.get_meta(f"mv:{tid}")
         if cached:
             try:
-                mv_id, ts = cached.split("|", 1)
+                id_list, ts = cached.split("|", 1)
                 fresh = time.time() - float(ts) < 60 * 60 * 24 * 30
             except ValueError:
                 fresh = False
             if fresh:
-                if mv_id and mv_id != "0":
-                    found = self.library.track(mv_id)
-                    if found:
-                        return found, False
-                return None, False
-        found = sources.find_real_video(
+                ids = [i for i in id_list.split(",") if i and i != "0"]
+                tracks = [self.library.track(i) for i in ids]
+                out = [t for t in tracks if t]
+                return out, False
+        cands = sources.find_real_video(
             self.cfg, track.get("artist") or "", track.get("title") or "",
             track.get("duration_s") or 0, exclude_id=tid)
-        if found:
-            self.library.upsert_track(found)
-            self.library.set_meta(f"mv:{tid}",
-                                  f"{found['id']}|{int(time.time())}")
-            return self.library.track(found["id"]) or found, True
+        if cands:
+            for t in cands:
+                self.library.upsert_track(t)   # titles for the join
+            self.library.set_meta(
+                f"mv:{tid}",
+                ",".join(t["id"] for t in cands) + f"|{int(time.time())}")
+            return cands, True
         self.library.set_meta(f"mv:{tid}", f"0|{int(time.time())}")
-        return None, True
+        return [], True
 
     def _swap_real_videos(self, picked: list[dict]) -> list[dict]:
         """Video mode: give picked tracks whose channel is a static-cover
@@ -948,27 +1054,21 @@ class MpvPlayer:
         searches = 0
         swapped: list[dict] = []
         for t in picked:
-            channel = (t.get("channel") or "").strip()
-            if channel and not sources.is_topic_channel(channel):
-                swapped.append(t)   # known real upload — nothing to do
+            if sources.is_real_video(t):
+                swapped.append(t)   # already a real video upload
                 continue
-            if channel and sources.is_topic_channel(channel) or not channel:
-                if searches >= 4:
-                    swapped.append(t)
-                    continue
-                try:
-                    mv, did = self._real_video_for(t)
-                except Exception:  # noqa: BLE001 — garnish
-                    mv, did = None, False
-                if did:
-                    searches += 1
-                if mv:
-                    t = dict(t)
-                    t["id"] = mv["id"]
-                    t["duration_s"] = mv.get("duration_s") or t.get("duration_s")
-                    t["thumbnail"] = mv.get("thumbnail") or t.get("thumbnail")
-                    t["channel"] = mv.get("channel") or ""
-                    t["fill_source"] = (t.get("fill_source") or "dna") + "+mv"
+            try:
+                cands, did = self._real_video_for(t)
+            except Exception:  # noqa: BLE001 — garnish
+                cands, did = [], False
+            if did:
+                searches += 1
+            if cands:
+                t = dict(t)
+                t["id"] = cands[0]["id"]
+                t["duration_s"] = cands[0].get("duration_s") or t.get("duration_s")
+                t["thumbnail"] = cands[0].get("thumbnail") or t.get("thumbnail")
+                t["fill_source"] = (t.get("fill_source") or "dna") + "+mv"
             swapped.append(t)
         return swapped
 

@@ -137,3 +137,28 @@ def test_swap_ok_accepts_real_mv_and_rejects_junk():
     # wrong duration rejected (some other video entirely)
     long = dict(real, id="lg1", title="Summertime Girls", duration_s=3600)
     assert not sources.swap_ok(long, "Y&T", "summertime girls", 240)
+
+
+def test_is_real_video_vevo_only():
+    # VEVO channel = the only hard 'real video' signal; title markers
+    # rank candidates but never verify them (titles lie)
+    assert sources.is_real_video({"title": "Whatever", "channel": "Y&TVEVO"})
+    assert not sources.is_real_video({"title": "X (Official Music Video)",
+                                      "channel": "YandTmaniak"})
+
+
+def test_video_score_prefers_official():
+    mv = {"title": "Summertime Girls - 4K UHD! (official music video Upscaled)",
+          "channel": "YandTmaniak"}
+    fan = {"title": "Summertime Girls", "channel": "YandTmaniak"}
+    assert sources.video_score(mv) > sources.video_score(fan)
+
+
+def test_is_real_video_vevo_only():
+    # title markers are a ranking signal, NOT a verification — a meme
+    # re-upload borrowed 'official music video' once
+    meme = {"title": "Summertime Girls - 4K UHD! (official music video "
+                     "Upscaled to 4K)", "channel": "YandTmaniak"}
+    assert not sources.is_real_video(meme)
+    assert sources.is_real_video({"title": "Anything",
+                                  "channel": "Y&TVEVO"})
