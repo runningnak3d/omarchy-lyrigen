@@ -252,13 +252,14 @@ def mix_tracks(cfg: Config, video_id: str, limit: int = 25) -> list[dict]:
         if not d or d["id"] in seen:
             continue
         seen.add(d["id"])
-        channel = re.sub(r"\s+-\s+Topic$", "", (d.get("channel") or ""))
+        raw_channel = d.get("channel") or ""
+        display_channel = re.sub(r"\s+-\s+Topic$", "", raw_channel)
         artist, title = split_artist(d.get("title") or "")
         if not artist:
-            artist = channel
+            artist = display_channel
         d["artist"], d["title"] = artist, title or d.get("title", "")
-        d["channel"] = channel
-        d["rank"] = len(tracks)
+        d["channel"] = raw_channel      # '- Topic' suffix kept: marks the
+        d["rank"] = len(tracks)         # static-cover audio uploads
         tracks.append(d)
         if len(tracks) >= limit:
             break

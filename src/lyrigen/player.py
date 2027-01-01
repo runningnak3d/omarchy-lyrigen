@@ -684,6 +684,13 @@ class MpvPlayer:
             [c["id"] for c in gen1[:4] if c.get("id")])
         t2 = time.monotonic()
         pools: list[list[dict]] = [gen1, gen2]
+        # video mode prefers REAL uploads: '- Topic' channels are
+        # auto-generated audio uploads whose "video" is a static album
+        # cover — same audio, worse screen. Stable sort keeps each
+        # pool's rank order within its class.
+        if self.video_on():
+            pools = [sorted(p, key=lambda t: (t.get("channel") or "")
+                            .strip().endswith("- Topic")) for p in pools]
         enough = n * 3
         t3 = time.monotonic()
         thunks = self._well_thunks(ctx, known_ids, seed_artists)
