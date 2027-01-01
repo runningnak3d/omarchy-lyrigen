@@ -17,6 +17,7 @@ by request_id.
 from __future__ import annotations
 
 import json
+import os
 import random
 import socket
 import subprocess
@@ -438,6 +439,15 @@ class MpvPlayer:
         try:
             if not self.ensure():
                 return
+            # the Dec 20 failure mode: mpv restarted from a degraded
+            # user-manager env (no WAYLAND_DISPLAY) — it plays audio but
+            # CANNOT create a video window, and every vid set silently
+            # reverts. Name it instead of swallowing.
+            if not (os.environ.get("WAYLAND_DISPLAY")
+                    or os.environ.get("DISPLAY")):
+                print("[lyrigen] WARNING: no WAYLAND_DISPLAY/DISPLAY in "
+                      "the daemon env — video output is impossible; "
+                      "restart lyrigen-player from a healthy session")
             has_video = any(
                 t.get("type") == "video" and not t.get("albumart")
                 for t in (self.command("get_property", "track-list") or []))
