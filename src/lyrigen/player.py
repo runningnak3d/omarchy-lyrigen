@@ -17,9 +17,11 @@ by request_id.
 from __future__ import annotations
 
 import json
+import random
 import socket
 import subprocess
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 from pathlib import Path
 
@@ -300,6 +302,18 @@ class MpvPlayer:
                     self.library.bake_record(track_id, key)
         except Exception:  # noqa: BLE001
             pass
+        # song-DNA prefetch: cache this track's radio chain so the next
+        # fill has fresh song-to-song adjacency (garnish, never a crash).
+        # Also warm the next two queue tracks, so pressing re-queue is
+        # cache hits instead of a 30s chain fetch.
+        threading.Thread(target=self._prefetch_dna, args=(track_id,),
+                         daemon=True).start()
+        for next_id in ids[pos + 1:pos + 3]:
+            if next_id:
+                tr = self.library.track(next_id) or {}
+                threading.Thread(target=self._prefetch_dna,
+                                 args=(next_id, tr.get("artist") or ""),
+                                 daemon=True).start()
         remaining = len(ids) - pos - 1
         if remaining < 2:
             self._auto_fill()
@@ -509,13 +523,11 @@ class MpvPlayer:
         # what's already in the queue + recently played — normalized
         # titles, so live versions and remasters of the same song dedup
         queue_tracks = self.library.queue_tracks()
-        recent = self.library._query(
-            "SELECT DISTINCT track_id FROM plays ORDER BY id DESC LIMIT 80")
+        recent = self.library.recent_play_ids(150)
         known_ids = set(self.library.queue())
-        known_ids.update(r["track_id"] for r in recent)
+        known_ids.update(recent)
         existing_norms: set[str] = set()
-        for t in queue_tracks + self.library.tracks(
-                [r["track_id"] for r in recent]):
+        for t in queue_tracks + self.library.tracks(list(recent)):
             existing_norms.add(sources.normalize_title(
                 t.get("title") or t.get("id", "")))
 
@@ -579,112 +591,268 @@ class MpvPlayer:
 
     def _diversified_fill(self, ctx: dict, existing_norms: set[str],
                           known_ids: set[str]) -> list[dict]:
-        """The artist-context radio: genre-aware discovery, same pipeline
-        as the search's 'similar songs' pane:
-        1. co-listening: artists played near the current artist
-        2. genre search: YouTube's '{artist} similar' (other artists)
-        3. vibe-matching station
-        4. top artists rotation (broad diversity)
-        5. current artist (last resort, title-deduped)
-        All filtered through title dedup; seed artist excluded from
-        non-last-resort sources."""
-        current_artist = (ctx.get("artist") or
-                          (self._current_track or {}).get("artist") or "")
+        """The artist-context radio, song-DNA first.
 
-        def try_add(candidates: list[dict], source: str) -> list[dict]:
-            out = []
-            for t in candidates:
-                norm = sources.normalize_title(t.get("title", ""))
-                title_lower = (t.get("title", "") or "").lower()
-                artist_lower = (t.get("artist", "") or "").lower()
-                seed_lower = current_artist.lower()
-                if (t["id"] not in known_ids
-                        and artist_lower != seed_lower
-                        # also reject compilations and covers whose TITLE
-                        # mentions the seed artist ("Best Of", "Greatest
-                        # Hits", live albums by the same artist)
-                        and (not seed_lower or seed_lower not in title_lower)
-                        and not sources.is_title_duplicate(norm, existing_norms)):
-                    existing_norms.add(norm)
-                    t["fill_source"] = source
-                    out.append(t)
-            return out
+        1. song DNA: YouTube's radio chain per track (Google's own
+           song-to-song adjacency, cached in track_links), seeded by
+           the current track plus one recent track for depth
+        2. garnish: the artist wells (co-listening, genre search) when
+           the DNA chain has nothing new to give
+        3. wildcard: one track from a DIFFERENT category station
+        Everything goes through quota_pick: per-artist cap, compilation
+        and tribute filtering, no-repeat (known_ids carries recent
+        plays)."""
+        seed = self._current_track or {}
+        seed_artist = seed.get("artist") or ctx.get("artist") or ""
+        n = 3   # tracks per fill — matches the queue's appetite
+        return self._radio_pool(
+            self._dna_seeds(), ctx, existing_norms, known_ids, n,
+            seed_artists=(seed_artist,))
 
-        # 1. co-listening: take ONE track from each of up to 2 different
-        #    co-listened artists (variety, not artist-piles)
-        collected: list[dict] = []
-        co_artists = self.library.co_listening_artists(current_artist)
-        for co in co_artists[:2]:
-            if len(collected) >= 2:
+    def radio_batch(self, seed_ids: list[str], seed_artists: list[str],
+                    n: int = 12) -> list[dict]:
+        """A fresh radio batch for queue regeneration: song DNA from the
+        given seeds, artist wells and a wildcard as garnish,
+        quota-picked. Tracks are upserted into the library."""
+        queue_tracks = self.library.queue_tracks()
+        recent = self.library.recent_play_ids(150)
+        known = set(self.library.queue()) | set(recent)
+        recent_tracks = self.library.tracks(list(recent))
+        norms = {sources.normalize_title(t.get("title") or "")
+                 for t in queue_tracks + recent_tracks}
+        ctx = {"artist": seed_artists[0] if seed_artists else ""}
+        picked = self._radio_pool(seed_ids[:2], ctx, norms, known, n,
+                                  seed_artists=tuple(seed_artists[:3]))
+        for t in picked:
+            self.library.upsert_track(t)
+        return picked
+
+    def _radio_pool(self, seeds: list[str], ctx: dict,
+                    existing_norms: set[str], known_ids: set[str],
+                    n: int,
+                    seed_artists: tuple[str, ...] = ()) -> list[dict]:
+        """Assemble a quota-picked radio batch. One GLOBAL quota pass
+        over an interleaved pool — per-source picking let a duo-named
+        artist slip past the cap and re-collapse the radio. Wells are
+        lazy: a rich DNA pool skips their network calls entirely."""
+        t0 = time.monotonic()
+        # cached chains first: seeds whose chains were already prefetched
+        # (played tracks) serve the press from cache; fresh tracks would
+        # each cost a chain fetch on the button path
+        cached = [sid for sid in seeds if self.library.links_for(sid)]
+        order = cached + [sid for sid in seeds if sid not in cached]
+        gen1 = self._dna_candidates(order[:2])
+        t1 = time.monotonic()
+        # gen-2 DNA: chains of the top linked tracks, fetched in one
+        # parallel batch — walking the recommendation graph outward
+        # beats more artist-adjacent wells when the near pool is
+        # exhausted by the no-repeat window
+        gen2 = self._dna_candidates(
+            [c["id"] for c in gen1[:4] if c.get("id")])
+        t2 = time.monotonic()
+        pools: list[list[dict]] = [gen1, gen2]
+        enough = n * 3
+        t3 = time.monotonic()
+        thunks = self._well_thunks(ctx, known_ids, seed_artists)
+        t4 = time.monotonic()
+        ran = 0
+        for fn in thunks:
+            if sum(len(p) for p in pools) >= enough:
                 break
             try:
-                found = sources.search(self.cfg, f"{co} songs", limit=4)
-                tracks = try_add(found[:3], f"co-listen: {co}")
-                if tracks:
-                    collected.extend(tracks[:1])   # one per co-artist
-            except Exception:  # noqa: BLE001
+                tf = time.monotonic()
+                lst = fn()
+                ran += 1
+                print(f"[lyrigen]   well {ran}: {len(lst)} cands "
+                      f"in {time.monotonic()-tf:.1f}s")
+            except Exception as exc:  # noqa: BLE001 — garnish
+                print(f"[lyrigen]   well {ran+1} FAILED: {str(exc)[:80]}")
                 continue
+            if lst:
+                pools.append(lst)
+        t5 = time.monotonic()
+        if sum(len(p) for p in pools) < enough:
+            wc = self._wildcard_pick(
+                seed_artists[0] if seed_artists else (ctx.get("artist") or ""),
+                existing_norms, known_ids)
+            if wc:
+                pools.append([wc])
 
-        # 2. genre search: one more track from a different vein
-        if len(collected) < 3 and current_artist:
-            try:
-                found = sources.search(self.cfg,
-                                       f"{current_artist} similar", limit=8)
-                tracks = try_add(found, f"similar: {current_artist}")
-                if tracks:
-                    collected.extend(tracks[:1])   # one from genre-mates
-            except Exception:  # noqa: BLE001
-                pass
+        # interleave pools so each source keeps a slot in the walk order
+        interleaved: list[dict] = []
+        i = 0
+        while len(interleaved) < enough:
+            added = False
+            for p in pools:
+                if i < len(p):
+                    interleaved.append(p[i])
+                    added = True
+            if not added:
+                break
+            i += 1
+        picked = sources.quota_pick(
+            interleaved, n, known_ids, existing_norms,
+            max_per_artist=2, compilation_seeds=seed_artists)
+        print(f"[lyrigen] radio pool: dna {t1-t0:.1f}s / walk {t2-t1:.1f}s / "
+              f"thunk-build {t4-t3:.1f}s / wells {t5-t4:.1f}s ({ran} ran) / "
+              f"quota {time.monotonic()-t5:.1f}s | pools "
+              f"{[len(p) for p in pools]} | picked {len(picked)}")
+        for t in picked:
+            t.setdefault("fill_source", "dna")
+        return picked
 
-        # 3. vibe-matching station: one more from the station well
-        if len(collected) < 3:
-            try:
-                cats = self.library.suggest_categories(current_artist)
-                stations = [s for s in self.library.stations()
-                            if s.get("category") in cats]
-                if stations:
-                    fill_count = int(self.library.get_meta("fill_count", "0"))
-                    station = stations[fill_count % len(stations)]
-                    resolved = sources.station_tracks(self.cfg, station["id"])
-                    tracks = try_add(resolved[:6], station["title"])
-                    if tracks:
-                        collected.extend(tracks[:1])
-                        # switch to station context for future fills
-                        self.library.set_fill_context(
-                            {"type": "station", "id": station["id"],
-                             "title": station["title"]})
-            except Exception:  # noqa: BLE001
-                pass
+    def _dna_seeds(self) -> list[str]:
+        """DNA seeds: the current track, then one distinct recent track
+        (a different song's chain = a different neighborhood)."""
+        seeds: list[str] = []
+        cur = (self._current_track or {}).get("id")
+        if cur:
+            seeds.append(cur)
+        for tid in self.library.recent_play_ids(4):
+            if tid not in seeds:
+                seeds.append(tid)
+            if len(seeds) >= 2:
+                break
+        return seeds
 
-        if collected:
-            return collected
+    def _dna_candidates(self, seed_ids: list[str]) -> list[dict]:
+        """Cached radio chains for the seeds; fetched here only if the
+        track-start prefetch lost the race or never ran. Titles carry no
+        invented artists — mix titles are often bare song names and
+        guessing mislabels the queue."""
+        missing = [sid for sid in seed_ids if not self.library.links_for(sid)]
+        if missing:
+            # parallel: a cold cache must not cost one chain-fetch each
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                for f in [ex.submit(self._fetch_chain, sid) for sid in missing]:
+                    f.result()
+        out: list[dict] = []
+        for sid in seed_ids:
+            for t in self.library.links_for(sid):
+                if t.get("title"):
+                    out.append(t)
+        return out
+
+    def _fetch_chain(self, seed_id: str) -> None:
+        """Fetch and cache one radio chain (exceptions swallowed — DNA
+        is garnish, never a crash)."""
+        try:
+            chain = sources.mix_tracks(self.cfg, seed_id)
+            for t in chain:
+                self.library.upsert_track(t)  # titles for the join
+            self.library.links_replace(
+                seed_id, [(t["id"], t["rank"]) for t in chain])
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _prefetch_dna(self, track_id: str) -> None:
+        try:
+            if not self.library.links_for(track_id):
+                chain = sources.mix_tracks(self.cfg, track_id)
+                for t in chain:
+                    self.library.upsert_track(t)   # titles for the join
+                self.library.links_replace(
+                    track_id, [(t["id"], t["rank"]) for t in chain])
+        except Exception:  # noqa: BLE001 — DNA is garnish, never a crash
+            pass
+
+    def _wildcard_pick(self, seed_artist: str,
+                       existing_norms: set[str],
+                       known_ids: set[str]) -> dict | None:
+        """One track from OUTSIDE the current cluster: a random station
+        whose category isn't the seed artist's. This is the slot that
+        keeps a Billy Joel evening from becoming a Billy Joel week."""
+        try:
+            cats = set(self.library.suggest_categories(seed_artist)) \
+                if seed_artist else set()
+            stations = [s for s in self.library.stations()
+                        if s.get("category") and s["category"] not in cats]
+            if not stations:
+                return None
+            station = random.choice(stations[:24])
+            cached = self.library.station_tracks(station["id"])
+            tracks = self.library.tracks(cached) if cached else []
+            if not tracks:
+                tracks = sources.station_tracks(self.cfg, station["id"])[:10]
+                if not tracks:
+                    return None
+                self.library.station_tracks_set(
+                    station["id"], [t["id"] for t in tracks])
+            picked = sources.quota_pick(tracks, 1, known_ids, existing_norms,
+                                        max_per_artist=1)
+            if picked:
+                picked[0]["fill_source"] = \
+                    f"wildcard: {station.get('title', '')[:24]}"
+            return picked[0] if picked else None
+        except Exception:  # noqa: BLE001 — garnish, never a crash
+            return None
+
+    def _well_thunks(self, ctx: dict, known_ids: set[str],
+                     seed_artists: tuple[str, ...]) -> list:
+        """Lazily-evaluated artist wells: each thunk fetches its raw
+        candidates when the pool needs them (network calls: skipped
+        entirely when the DNA pool is already rich). Filtering is
+        minimal here; the global quota pass in _radio_pool decides."""
+        current_artist = (ctx.get("artist") or
+                          (self._current_track or {}).get("artist") or "")
+        seed_lowers = {s.lower() for s in seed_artists if s}
+
+        def fetch(query: str, limit: int) -> list[dict]:
+            found = sources.search(self.cfg, query, limit=limit)
+            out = []
+            for t in found:
+                if sources.is_compilation(t.get("title", ""),
+                                          t.get("duration_s") or 0):
+                    continue
+                if sources.is_not_music(t.get("title", "")):
+                    continue
+                if (t.get("artist") or "").lower() in seed_lowers:
+                    continue
+                out.append(t)
+            return out
+
+        thunks: list = []
+
+        # 1. co-listening: one candidate batch per co-listened artist
+        for co in self.library.co_listening_artists(current_artist)[:2]:
+            thunks.append(lambda co=co: fetch(f"{co} songs", 4))
+
+        # 2. genre search: a different vein
+        if current_artist:
+            thunks.append(lambda: fetch(f"{current_artist} similar", 8))
+
+        # 3. vibe-matching station (rotates by fill_count)
+        def vibe_station() -> list[dict]:
+            cats = self.library.suggest_categories(current_artist)
+            stations = [s for s in self.library.stations()
+                        if s.get("category") in cats]
+            if not stations:
+                return []
+            fill_count = int(self.library.get_meta("fill_count", "0"))
+            station = stations[fill_count % len(stations)]
+            self.library.set_meta("fill_count", str(fill_count + 1))
+            self.library.set_fill_context(
+                {"type": "station", "id": station["id"],
+                 "title": station["title"]})
+            cached = self.library.station_tracks(station["id"])
+            tracks = self.library.tracks(cached) if cached else []
+            return tracks or sources.station_tracks(
+                self.cfg, station["id"])[:10]
+
+        thunks.append(vibe_station)
 
         # 4. top artists rotation (broad diversity)
-        top = [a["artist"] for a in self.library.top_artists(limit=10)
-               if a["artist"] and a["artist"] != current_artist]
-        if top:
+        def top_rotation() -> list[dict]:
+            top = [a["artist"] for a in self.library.top_artists(limit=10)
+                   if a["artist"] and a["artist"] != current_artist]
+            if not top:
+                return []
             fill_count = int(self.library.get_meta("fill_count", "0"))
-            self.library.set_meta("fill_count", str(fill_count + 1))
             pick = top[fill_count % len(top)]
-            try:
-                found = sources.search(self.cfg, f"{pick} songs", limit=4)
-                tracks = try_add(found[:2], f"top: {pick}")
-                if tracks:
-                    return tracks
-            except Exception:  # noqa: BLE001
-                pass
+            return fetch(f"{pick} songs", 4)
 
-        # 5. last resort: current artist (title-deduped)
-        if current_artist:
-            try:
-                found = sources.search(
-                    self.cfg, f"{current_artist} songs", limit=6)
-                return self._filter_unique(
-                    [t for t in found if t["id"] not in known_ids],
-                    existing_norms)[:2]
-            except Exception:  # noqa: BLE001
-                pass
-        return []
+        thunks.append(top_rotation)
+        return thunks
 
     def stop(self) -> None:
         self.command("playlist_clear")

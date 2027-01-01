@@ -75,6 +75,23 @@ CREATE TABLE IF NOT EXISTS meta(
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS track_links(
+    -- song-level DNA: YouTube's radio chain per track (what Google
+    -- serves as "you might like next"), rank = relevance order
+    seed_id TEXT NOT NULL,
+    linked_id TEXT NOT NULL,
+    rank INTEGER NOT NULL DEFAULT 0,
+    added_at TEXT NOT NULL,
+    PRIMARY KEY(seed_id, linked_id)
+);
+CREATE INDEX IF NOT EXISTS idx_links_seed ON track_links(seed_id, rank);
+CREATE TABLE IF NOT EXISTS track_meta(
+    -- lazy full-metadata cache (tags/genre, era) for tracks we consider
+    id TEXT PRIMARY KEY,
+    tags TEXT NOT NULL DEFAULT '[]',
+    year INTEGER,
+    fetched_at TEXT NOT NULL
+);
 """
 
 
@@ -96,6 +113,57 @@ class Library:
 
     def close(self) -> None:
         self._db.close()
+
+    # ---------------- track DNA ----------------
+
+    def links_replace(self, seed_id: str, linked: list[tuple[str, int]]) -> None:
+        """Store the radio chain for a seed (ordered, deduped)."""
+        now = _now()
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM track_links WHERE seed_id=?",
+                             (seed_id,))
+            self._db.executemany(
+                "INSERT OR IGNORE INTO track_links(seed_id, linked_id, rank,"
+                " added_at) VALUES(?,?,?,?)",
+                [(seed_id, lid, rank, now) for lid, rank in linked])
+
+    def links_for(self, seed_id: str) -> list[dict]:
+        """Cached chain for a seed (tracks joined in, rank order)."""
+        return self._query(
+            """SELECT l.linked_id AS id, l.rank, t.title, t.artist,
+                      t.duration_s, t.thumbnail
+                 FROM track_links l LEFT JOIN tracks t ON t.id = l.linked_id
+                WHERE l.seed_id = ? ORDER BY l.rank""",
+            (seed_id,))
+
+    def meta_set(self, track_id: str, tags: list[str], year: int | None) -> None:
+        self._exec(
+            """INSERT INTO track_meta(id, tags, year, fetched_at)
+               VALUES(?,?,?,?)
+               ON CONFLICT(id) DO UPDATE SET tags=excluded.tags,
+                   year=COALESCE(excluded.year, year),
+                   fetched_at=excluded.fetched_at""",
+            (track_id, json.dumps(tags or []), year, _now()))
+
+    def meta_get(self, track_id: str) -> dict | None:
+        row = self._one("SELECT * FROM track_meta WHERE id=?", (track_id,))
+        if row and isinstance(row.get("tags"), str):
+            try:
+                row["tags"] = json.loads(row["tags"])
+            except ValueError:
+                row["tags"] = []
+        return row
+
+    def recent_play_ids(self, limit: int = 150) -> list[str]:
+        """Distinct track ids from recent plays, newest first."""
+        rows = self._query(
+            "SELECT track_id FROM plays ORDER BY id DESC LIMIT ?",
+            (limit,))
+        out: list[str] = []
+        for r in rows:
+            if r["track_id"] not in out:
+                out.append(r["track_id"])
+        return out
 
     # ---------------- generic helpers ----------------
 
@@ -193,7 +261,13 @@ class Library:
 
     def co_listening_artists(self, artist: str) -> list[str]:
         """Artists played in temporal proximity (±10 plays) to the given
-        artist in the play history — the strongest 'similar' signal."""
+        artist in the play history — the strongest 'similar' signal.
+
+        The ±10 window is a PK-RANGE join (p2.id BETWEEN), NOT ABS():
+        ABS() defeats the index and turns this into a full-table scan
+        per play — the collapsed radio (thousands of plays by one
+        artist) made this query take 30+ seconds. Bounded to the last
+        400 plays: fresh signal, bounded cost."""
         if not artist:
             return []
         try:
@@ -201,10 +275,13 @@ class Library:
                 """SELECT DISTINCT t2.artist, COUNT(*) AS proximity
                      FROM plays p1
                           JOIN tracks t1 ON t1.id = p1.track_id
-                          JOIN plays p2 ON ABS(p2.id - p1.id) <= 10
+                          JOIN plays p2 ON p2.id BETWEEN p1.id - 10
+                                                       AND p1.id + 10
                                        AND p2.id != p1.id
                           JOIN tracks t2 ON t2.id = p2.track_id
                     WHERE LOWER(t1.artist) = LOWER(?)
+                      AND p1.id > (SELECT COALESCE(MAX(id), 0) - 400
+                                   FROM plays)
                       AND t2.artist != ''
                       AND LOWER(t2.artist) != LOWER(?)
                     GROUP BY t2.artist

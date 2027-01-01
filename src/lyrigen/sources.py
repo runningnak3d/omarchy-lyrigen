@@ -47,8 +47,12 @@ def _parse_tab_line(line: str) -> dict | None:
         out["title"] = parts[1].strip()
     if len(parts) > 2 and parts[2].strip().isdigit():
         out["duration_s"] = float(parts[2].strip())
-    if len(parts) > 3 and parts[3].strip().startswith("http"):
-        out["thumbnail"] = parts[3].strip()
+    if len(parts) > 3:
+        v = parts[3].strip()
+        if v.startswith("http"):
+            out["thumbnail"] = v      # station_tracks variant
+        elif v:
+            out["channel"] = v        # mix_tracks variant: the uploader
     return out
 
 
@@ -224,6 +228,123 @@ def station_tracks(cfg: Config, station_id: str) -> list[dict]:
             d["artist"], d["title"] = artist, title or d.get("title", "")
             tracks.append(d)
     return tracks
+
+
+def mix_tracks(cfg: Config, video_id: str, limit: int = 25) -> list[dict]:
+    """Song-level DNA: YouTube's radio chain for a video (the 'RD' mix
+    the app serves as 'you might like next'). Google's own genome,
+    unauthenticated. The /playlist?list=RD<id> endpoint is unviewable
+    to yt-dlp, but the WATCH-page form still flat-extracts. Order is
+    Google's relevance order and is preserved as `rank`.
+
+    Mix titles are often bare song names ('Rhiannon') with no artist;
+    the CHANNEL is the honest fallback (uploader = the artist, or the
+    honest name of a cover channel)."""
+    out = _ytdl(cfg, [
+        "--flat-playlist", "--skip-download", "--no-warnings", "-q",
+        "--print", "%(id)s\t%(title)s\t%(duration)s\t%(channel)s",
+        f"https://www.youtube.com/watch?v={video_id}&list=RD{video_id}",
+    ], timeout=25)
+    tracks: list[dict] = []
+    seen: set[str] = {video_id}
+    for line in out.splitlines():
+        d = _parse_tab_line(line)
+        if not d or d["id"] in seen:
+            continue
+        seen.add(d["id"])
+        channel = re.sub(r"\s+-\s+Topic$", "", (d.get("channel") or ""))
+        artist, title = split_artist(d.get("title") or "")
+        if not artist:
+            artist = channel
+        d["artist"], d["title"] = artist, title or d.get("title", "")
+        d["channel"] = channel
+        d["rank"] = len(tracks)
+        tracks.append(d)
+        if len(tracks) >= limit:
+            break
+    return tracks
+
+
+_NOT_MUSIC = re.compile(
+    r"\b(explained?|reaction|reacts|tier list|ranking|documentary|"
+    r"interview|podcast|tutorial|lesson|analysis|breakdown|essay|"
+    r"history of|review|top \d+|best songs|greatest songs|things you|"
+    r"you should|you need|the secret|covers? by|behind the (song|music|"
+    r"scenes)|deep dive|vault|how .{0,30}(writes|played|made))\b", re.I)
+
+
+def is_not_music(title: str) -> bool:
+    """True for YouTube results that pass the compilation filter but
+    aren't songs: video essays ('Why X writes songs differently'),
+    listicles ('3 Piano Moves You Should Steal'), reactions,
+    interviews. Conservative on purpose — the cost of skipping one
+    candidate is low, the pool is big, and a listicle in the queue is
+    unforgivable."""
+    return bool(_NOT_MUSIC.search(title or ""))
+
+
+def artist_group(artist: str) -> str:
+    """Quota grouping key: the PRIMARY artist of a credit string.
+    'Billy Joel & Paul McCartney' groups with Billy Joel, so a duo
+    string can't dodge the per-artist cap and re-collapse the radio.
+    Display keeps the full credit; only grouping is normalized. Bare
+    'and' splits too — worst case two rarely-co-occurring names share
+    a cap, which errs toward variety."""
+    a = (artist or "").strip().lower()
+    if not a:
+        return ""
+    return re.split(r"\s+(?:&|×|and|with|feat\.?|ft\.?)\s+", a)[0].strip(" ,;")
+
+
+def track_year(title: str) -> int | None:
+    """Best-effort song year from the title: an explicit (1977) is the
+    year; a (2004 Remaster) anchors the era anyway — close enough for
+    radio variety (don't serve five decades of the same half-decade)."""
+    m = re.search(r"\b(19[5-9]\d|20[0-4]\d)\b", title or "")
+    return int(m.group(1)) if m else None
+
+
+def quota_pick(candidates: list[dict], n: int, known_ids: set[str],
+               existing_norms: set[str], max_per_artist: int = 2,
+               compilation_seeds: set[str] | tuple[str, ...] = ()) -> list[dict]:
+    """Pick n candidates with variety guardrails, in candidate order:
+    skip known/recent/compilation, then enforce a per-artist cap so no
+    artist can pile up the way a duo-named live video did (93 of 120
+    plays once). `compilation_seeds` are artist-name fragments whose
+    mention in a TITLE marks a compilation/tribute about them ('Best of
+    X', 'X covers Y')."""
+    out: list[dict] = []
+    per_artist: dict[str, int] = {}
+    picked_ids: set[str] = set()
+    seeds = {s.lower() for s in compilation_seeds if s}
+    for t in candidates:
+        if len(out) >= n:
+            break
+        tid = t.get("id") or ""
+        if not tid or tid in known_ids or tid in picked_ids:
+            continue
+        title = t.get("title") or ""
+        if is_compilation(title, t.get("duration_s") or 0):
+            continue
+        if is_not_music(title):
+            continue
+        artist = (t.get("artist") or "").strip()
+        artist_l = artist.lower()
+        group = artist_group(artist) or artist_l
+        title_l = title.lower()
+        if seeds and any(s in title_l and s != artist_l for s in seeds):
+            continue   # covers/tributes ABOUT a seed artist, not by them
+        norm = normalize_title(title)
+        if is_title_duplicate(norm, existing_norms):
+            continue
+        if group:
+            if per_artist.get(group, 0) >= max_per_artist:
+                continue
+            per_artist[group] = per_artist.get(group, 0) + 1
+        existing_norms.add(norm)
+        picked_ids.add(tid)
+        out.append(t)
+    return out
 
 
 def channel_tracks(cfg: Config, handle: str) -> list[dict]:
