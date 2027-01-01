@@ -739,7 +739,8 @@ class LyrigenHandler(BaseHTTPRequestHandler):
                     )
                 except (OSError, subprocess.TimeoutExpired):
                     pass
-                self.player.play_tracks(tracks)
+                self.player.play_tracks(tracks, artist_only=bool(
+                    data.get("artist_only")))
                 self._send_json(200, {"ok": True, "method": "player",
                                       "title": tracks[0].get("title", "")})
                 return

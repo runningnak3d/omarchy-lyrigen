@@ -320,8 +320,11 @@ class MpvPlayer:
 
     # ---------------- public API ----------------
 
-    def play_tracks(self, tracks: list[dict], append: bool = False) -> None:
-        """Play (replace) or append tracks: [{id, title, artist, ...}]."""
+    def play_tracks(self, tracks: list[dict], append: bool = False,
+                    artist_only: bool = False) -> None:
+        """Play (replace) or append tracks: [{id, title, artist, ...}].
+        artist_only pins the radio to the seed artist's own songs
+        (strict artist radio) instead of DNA-mixed variety."""
         if not tracks:
             return
         for t in tracks:
@@ -339,12 +342,15 @@ class MpvPlayer:
         else:
             self.library.queue_set([t["id"] for t in tracks])
             first = tracks[0]
-            self.library.set_fill_context({
+            ctx = {
                 "type": "artist",
                 "id": first["id"],
                 "title": first.get("title", ""),
                 "artist": first.get("artist", ""),
-            })
+            }
+            if artist_only:
+                ctx["mode"] = "strict"
+            self.library.set_fill_context(ctx)
             if self.ensure():
                 self._set_video_format()
                 self.command("loadfile",
@@ -636,6 +642,23 @@ class MpvPlayer:
         artist slip past the cap and re-collapse the radio. Wells are
         lazy: a rich DNA pool skips their network calls entirely."""
         t0 = time.monotonic()
+        # strict artist radio (the popup's "songs by this artist"):
+        # ONLY the seed artist's own songs — no DNA, no co-listen, no
+        # wildcard. Falls back to the DNA pool when the well runs dry
+        # (variety beats silence).
+        seed_group = sources.artist_group(
+            seed_artists[0] if seed_artists else (ctx.get("artist") or ""))
+        if ctx.get("mode") == "strict" and seed_group:
+            strict = self._strict_artist_candidates(seed_group)
+            queue_counts = self._queue_artist_counts()
+            picked = sources.quota_pick(
+                strict, n, known_ids, existing_norms,
+                ignore_artist_cap=True, queue_artist_counts=queue_counts)
+            for t in picked:
+                t.setdefault("fill_source", f"strict: {seed_group[:20]}")
+            if picked:
+                return picked
+            print("[lyrigen] strict artist pool ran dry — DNA fallback")
         # cached chains first: seeds whose chains were already prefetched
         # (played tracks) serve the press from cache; fresh tracks would
         # each cost a chain fetch on the button path
@@ -692,7 +715,8 @@ class MpvPlayer:
             i += 1
         picked = sources.quota_pick(
             interleaved, n, known_ids, existing_norms,
-            max_per_artist=2, compilation_seeds=seed_artists)
+            max_per_artist=2, compilation_seeds=seed_artists,
+            queue_artist_counts=self._queue_artist_counts())
         print(f"[lyrigen] radio pool: dna {t1-t0:.1f}s / walk {t2-t1:.1f}s / "
               f"thunk-build {t4-t3:.1f}s / wells {t5-t4:.1f}s ({ran} ran) / "
               f"quota {time.monotonic()-t5:.1f}s | pools "
@@ -700,6 +724,39 @@ class MpvPlayer:
         for t in picked:
             t.setdefault("fill_source", "dna")
         return picked
+
+    def _queue_artist_counts(self) -> dict:
+        """Artist-group counts for what's currently QUEUED — the cap is
+        queue-aware so a seed artist can't re-residency the radio one
+        batch at a time."""
+        counts: dict[str, int] = {}
+        for t in self.library.queue_tracks():
+            g = sources.artist_group(t.get("artist") or "")
+            if g:
+                counts[g] = counts.get(g, 0) + 1
+        return counts
+
+    def _strict_artist_candidates(self, seed_group: str) -> list[dict]:
+        """The seed artist's own songs, via two searches; candidates
+        whose artist group differs are dropped (YouTube fuzzy-searches,
+        so an '{artist} songs' query can return other artists — those
+        stay out of a strict radio). Bare-title results are dropped
+        too: inventing artists mislabels the queue."""
+        out: list[dict] = []
+        seen: set[str] = set()
+        for query in (f"{seed_group} songs", f"{seed_group} hits"):
+            try:
+                found = sources.search(self.cfg, query, limit=12)
+            except Exception:  # noqa: BLE001 — garnish
+                continue
+            for t in found:
+                if t.get("id") in seen:
+                    continue
+                if sources.artist_group(t.get("artist") or "") != seed_group:
+                    continue
+                seen.add(t["id"])
+                out.append(t)
+        return out
 
     def _dna_seeds(self) -> list[str]:
         """DNA seeds: the current track, then one distinct recent track

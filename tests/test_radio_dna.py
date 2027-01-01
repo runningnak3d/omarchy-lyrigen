@@ -84,3 +84,38 @@ def test_quota_pick_groups_duo_with_primary():
     bjs = [x for x in out if "billy joel" in x["artist"].lower()]
     assert len(bjs) <= 2
     assert any(x["id"] == "x1" for x in out)
+
+
+def test_quota_pick_queue_aware_cap():
+    # queue already holds 2 Y&T: batch cap total is 3, so one more
+    # Y&T is allowed, then the group is closed
+    cands = [t("y1", "Y&T Song One", "Y&T"),
+             t("y2", "Y&T Song Two", "Y&T"),
+             t("y3", "Y&T Song Three", "Y&T"),
+             t("x1", "Other Song", "Other Artist")]
+    out = sources.quota_pick(cands, 4, set(), set(),
+                             max_per_artist=2, artist_cap_total=3,
+                             queue_artist_counts={"y&t": 2})
+    groups = [sources.artist_group(x["artist"]) for x in out]
+    assert groups.count("y&t") == 1          # 2 queued + 1 = 3 total
+    assert "x1" in [x["id"] for x in out]    # pool not starved for others
+
+
+def test_quota_pick_queue_aware_cap_saturated():
+    # queue already holds 3+ of the artist: batch adds zero more
+    cands = [t("y1", "Y&T Song One", "Y&T"),
+             t("y2", "Y&T Song Two", "Y&T"),
+             t("x1", "Other Song", "Other Artist")]
+    out = sources.quota_pick(cands, 4, set(), set(),
+                             max_per_artist=2, artist_cap_total=3,
+                             queue_artist_counts={"y&t": 3})
+    assert [x["id"] for x in out] == ["x1"]
+
+
+def test_quota_pick_ignore_cap_for_strict_radio():
+    cands = [t("y1", "Y&T Song One", "Y&T"),
+             t("y2", "Y&T Song Two", "Y&T"),
+             t("y3", "Y&T Song Three", "Y&T"),
+             t("y4", "Y&T Song Four", "Y&T")]
+    out = sources.quota_pick(cands, 4, set(), set(), ignore_artist_cap=True)
+    assert len(out) == 4

@@ -306,13 +306,23 @@ def track_year(title: str) -> int | None:
 
 def quota_pick(candidates: list[dict], n: int, known_ids: set[str],
                existing_norms: set[str], max_per_artist: int = 2,
-               compilation_seeds: set[str] | tuple[str, ...] = ()) -> list[dict]:
+               compilation_seeds: set[str] | tuple[str, ...] = (),
+               queue_artist_counts: dict | None = None,
+               artist_cap_total: int = 3,
+               ignore_artist_cap: bool = False) -> list[dict]:
     """Pick n candidates with variety guardrails, in candidate order:
-    skip known/recent/compilation, then enforce a per-artist cap so no
-    artist can pile up the way a duo-named live video did (93 of 120
-    plays once). `compilation_seeds` are artist-name fragments whose
-    mention in a TITLE marks a compilation/tribute about them ('Best of
-    X', 'X covers Y')."""
+    skip known/recent/compilation, then enforce a per-artist cap.
+
+    The cap is QUEUE-AWARE: what's already in the queue counts toward
+    the limit (artist_cap_total across queue + batch), so a seed artist
+    can't quietly re-residency the radio one batch at a time — four
+    queued Y&T tracks means the next batch adds zero more Y&T. Pass
+    ignore_artist_cap=True for strict artist radios (dedup, compilation
+    and non-music filters still apply).
+
+    `compilation_seeds` are artist-name fragments whose mention in a
+    TITLE marks a compilation/tribute about them ('Best of X', 'X
+    covers Y')."""
     out: list[dict] = []
     per_artist: dict[str, int] = {}
     picked_ids: set[str] = set()
@@ -337,8 +347,13 @@ def quota_pick(candidates: list[dict], n: int, known_ids: set[str],
         norm = normalize_title(title)
         if is_title_duplicate(norm, existing_norms):
             continue
-        if group:
-            if per_artist.get(group, 0) >= max_per_artist:
+        if group and not ignore_artist_cap:
+            queued = (queue_artist_counts or {}).get(group, 0)
+            # batch allowance shrinks as the queue fills with the artist:
+            # 0 queued -> 2 this batch; 1 -> 2; 2 -> 1; 3+ -> 0
+            batch_allowance = max(0, min(max_per_artist,
+                                         artist_cap_total - queued))
+            if per_artist.get(group, 0) >= batch_allowance:
                 continue
             per_artist[group] = per_artist.get(group, 0) + 1
         existing_norms.add(norm)
