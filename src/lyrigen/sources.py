@@ -15,6 +15,7 @@ import json
 import re
 import subprocess
 import urllib.request
+from pathlib import Path
 
 from lyrigen.config import Config
 
@@ -185,6 +186,26 @@ def resolve(cfg: Config, ids: list[str]) -> list[dict]:
                 "thumbnail": parts[4].strip(),
             }
     return [by_id[i] for i in ids if i in by_id]
+
+
+def download_audio(cfg: Config, video_id: str, outdir) -> Path:
+    """Download bestaudio for one video id into outdir; returns the file
+    path. m4a preferred (every Android device decodes AAC), opus webm
+    fallback. yt-dlp's own downloader is used deliberately — googlevideo
+    403s direct fetches from most other HTTP client fingerprints."""
+    outdir = Path(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    _ytdl(cfg, [
+        "-f", "bestaudio[ext=m4a]/bestaudio",
+        "--no-playlist", "--no-warnings", "-q",
+        "-o", str(outdir / "%(id)s.%(ext)s"),
+        f"https://www.youtube.com/watch?v={video_id}",
+    ], timeout=600)
+    for p in sorted(outdir.glob(f"{video_id}.*")):
+        if p.suffix.lstrip(".").lower() in (
+                "m4a", "mp4", "webm", "opus", "ogg", "mp3"):
+            return p
+    raise SourceError(f"no audio file produced for {video_id}")
 
 
 def station_tracks(cfg: Config, station_id: str) -> list[dict]:

@@ -20,6 +20,8 @@ Playback & library (all JSON):
   GET  /api/library?q=&favorites=     -> your tracks
   GET  /api/track/<id>                 -> track + bake status
   POST /api/track/<id>/favorite {value}
+  GET  /api/stream/<id>                -> ranged audio proxy (phone app)
+  POST /api/queue/add {track_ids}      -> append to queue, no playback
 
 Lyrics & search (unchanged behavior):
   GET  /api/lyrics?artist=&title=&album=   -> {status, lrc} | 404
@@ -32,11 +34,12 @@ Lyrics & search (unchanged behavior):
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import threading
+import time
 import urllib.parse
-import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -53,12 +56,20 @@ MAX_BODY = 2 * 1024 * 1024
 
 class LyrigenHandler(BaseHTTPRequestHandler):
     server_version = "lyrigen/0.2"
+    protocol_version = "HTTP/1.1"   # keep-alive: the phone polls + streams
 
     # injected by serve():
     baker: Baker
     cfg: Config
     library: Library
     player: MpvPlayer
+    audio_dir: Path
+
+    # per-track download coordination, shared across request threads
+    audio_locks: dict = {}      # video id -> Event (download in flight)
+    audio_locks_guard = threading.Lock()
+    audio_fail: dict = {}       # video id -> failure wall time (throttle)
+    AUDIO_CAP_BYTES = 2 * 1024 ** 3   # audio cache size cap (LRU evict)
 
     # ---- plumbing ----
 
@@ -234,6 +245,23 @@ class LyrigenHandler(BaseHTTPRequestHandler):
                 "volume": self.player.volume(),
                 "queue_count": len(self.library.queue()),
             })
+        elif route.startswith("stations/") and route.endswith("/tracks"):
+            # phone app: station tracks WITHOUT starting playback
+            sid = parts[-2]
+            station = next((s for s in self.library.stations()
+                            if s["id"] == sid), None)
+            if station is None:
+                self._send_json(404, {"error": "no such station"})
+                return
+            try:
+                tracks = sources.station_tracks(self.cfg, sid)
+            except Exception as exc:  # noqa: BLE001
+                self._error(exc, "station resolve")
+                return
+            for t in tracks:
+                self.library.upsert_track(t)
+            self.library.station_tracks_set(sid, [t["id"] for t in tracks])
+            self._send_json(200, {"station": station, "tracks": tracks})
         elif route == "stations":
             category = arg("category")
             stations = self.library.stations(category) if category \
@@ -257,6 +285,8 @@ class LyrigenHandler(BaseHTTPRequestHandler):
                 q=arg("q"),
                 favorites=arg("favorites") in ("1", "true"),
             )})
+        elif route.startswith("stream/"):
+            self._handle_stream(parts[-1])
         elif route.startswith("track/"):
             tid = parts[-1]
             track = self.library.track(tid)
@@ -289,6 +319,8 @@ class LyrigenHandler(BaseHTTPRequestHandler):
 
         if route == "queue":
             self._post_queue(data)
+        elif route == "queue/add":
+            self._handle_queue_add(data)
         elif route == "queue/regenerate":
             self._handle_requeue(data)
         elif route == "queue/station" or route == "stations/play":
@@ -801,6 +833,163 @@ class LyrigenHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "method": "new-tab",
                                   "reason": str(exc)[:150]})
 
+    # ---------------- phone streaming ----------------
+
+    def _handle_stream(self, tid: str) -> None:
+        """Ranged audio for the phone app, served from a download-on-
+        demand cache. googlevideo 403s direct streaming from most HTTP
+        client fingerprints (python, curl) — but accepts yt-dlp's own
+        downloader — so we cache the audio file and serve byte ranges
+        ourselves. Repeat plays are free, and seeking is a trivial file
+        slice that works identically on LAN and over VPN."""
+        if not re.fullmatch(r"[A-Za-z0-9_-]{6,}", tid or ""):
+            self._send_json(400, {"error": "bad track id"})
+            return
+        try:
+            path = self._audio_file(tid)
+        except Exception as exc:  # noqa: BLE001 — download/resolve errors
+            print(f"[lyrigen] audio fetch failed for {tid}: {exc}")
+            self._send_json(502, {"error": f"audio fetch failed: "
+                                           f"{str(exc)[:150]}"})
+            return
+        if path is None:
+            self._send_json(404, {"error": "could not fetch audio"})
+            return
+        self._serve_file_range(path)
+
+    def _audio_file(self, tid: str):
+        """Return the cached audio path for a video id, downloading it
+        on first use. Exactly one thread downloads; concurrent ranged
+        requests (ExoPlayer issues several) wait on the event."""
+        with self.audio_locks_guard:
+            failed_at = self.audio_fail.get(tid)
+            if failed_at and time.time() - failed_at < 60:
+                return None
+        while True:
+            with self.audio_locks_guard:
+                ev = self.audio_locks.get(tid)
+                if ev is None:
+                    p = self._existing_audio(tid)
+                    if p is not None:
+                        os.utime(p)
+                        return p
+                    ev = threading.Event()
+                    self.audio_locks[tid] = ev
+                    mine = True
+                else:
+                    mine = False
+            if not mine:
+                ev.wait(timeout=600)   # downloader broadcasts on finish
+                continue   # re-loop: lock is gone, file check decides
+            try:
+                p = self._existing_audio(tid)
+                if p is None:
+                    sources.download_audio(self.cfg, tid, self.audio_dir)
+                    p = self._existing_audio(tid)
+                if p is not None:
+                    self._cleanup_audio_cache()
+                else:
+                    with self.audio_locks_guard:
+                        self.audio_fail[tid] = time.time()
+                return p
+            finally:
+                ev.set()
+                with self.audio_locks_guard:
+                    self.audio_locks.pop(tid, None)
+
+    _AUDIO_EXTS = (".m4a", ".mp4", ".webm", ".opus", ".ogg", ".mp3")
+
+    def _existing_audio(self, tid: str):
+        try:
+            hits = [p for p in self.audio_dir.glob(f"{tid}.*")
+                    if p.suffix.lower() in self._AUDIO_EXTS]
+        except OSError:
+            return None
+        if not hits:
+            return None
+        hits.sort(key=lambda p: (p.suffix != ".m4a", p.name))
+        return hits[0]
+
+    def _cleanup_audio_cache(self) -> None:
+        """Evict oldest-played files past the cache cap (LRU by mtime;
+        the phone app touches mtime on each play)."""
+        try:
+            files = [p for p in self.audio_dir.iterdir()
+                     if p.suffix.lower() in self._AUDIO_EXTS]
+            sized = sorted(((p.stat().st_mtime, p.stat().st_size, p)
+                            for p in files))
+            total = sum(s for _, s, _ in sized)
+            for _, size, p in sized:
+                if total <= self.AUDIO_CAP_BYTES:
+                    break
+                total -= size
+                p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _serve_file_range(self, path: Path) -> None:
+        size = path.stat().st_size
+        suffix = path.suffix.lower()
+        if suffix in (".m4a", ".mp4"):
+            ctype = "audio/mp4"
+        elif suffix in (".webm", ".opus", ".ogg"):
+            ctype = "audio/webm"
+        else:
+            ctype = "audio/mpeg"
+        start, end, code = 0, size - 1, 200
+        rng = self.headers.get("Range")
+        if rng:
+            m = re.fullmatch(r"bytes=(\d*)-(\d*)", rng.strip())
+            if m and (m.group(1) or m.group(2)):
+                if m.group(1):   # bytes=start-end / bytes=start-
+                    start = int(m.group(1))
+                    if m.group(2):
+                        end = int(m.group(2))
+                else:            # bytes=-N (last N bytes)
+                    start = max(0, size - int(m.group(2)))
+                end = min(end, size - 1)
+                if start > end or start >= size:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                code = 206
+        length = end - start + 1
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        if code == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        try:
+            with path.open("rb") as f:
+                f.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = f.read(min(64 * 1024, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass   # phone went away mid-stream; nothing to send
+
+    def _handle_queue_add(self, data: dict) -> None:
+        """Append tracks to the shared queue WITHOUT starting desktop
+        playback — the phone app's add-to-queue."""
+        ids = self._track_ids_from(data)
+        if not ids:
+            self._send_json(400, {"error": "track_ids required"})
+            return
+        tracks = sources.resolve(self.cfg, ids)
+        if not tracks:
+            self._send_json(404, {"error": "could not resolve tracks"})
+            return
+        self.player.queue_add(tracks)
+        self._send_json(200, {"ok": True, "added": len(tracks)})
+
     # ---------------- legacy lyrics handlers (unchanged behavior) ----
 
     def _handle_queue(self, data: dict) -> None:
@@ -890,6 +1079,7 @@ def serve(cfg: Config) -> None:
     Handler.cfg = cfg
     Handler.library = library
     Handler.player = player
+    Handler.audio_dir = Path(cfg.cache_dir) / "audio"
     httpd = ThreadingHTTPServer((cfg.host, cfg.port), Handler)
     print(f"[lyrigen] listening on http://{cfg.host}:{cfg.port} "
           f"(model={cfg.model} cache={cfg.cache_dir} "

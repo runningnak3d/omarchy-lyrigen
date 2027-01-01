@@ -341,6 +341,21 @@ class MpvPlayer:
                                  f"https://www.youtube.com/watch?v={t['id']}",
                                  "append-play")
 
+    def queue_add(self, tracks: list[dict]) -> None:
+        """Append to the queue WITHOUT starting playback (the phone
+        app's add-to-queue): library queue grows, mpv playlist grows
+        with plain 'append' — an idle player stays idle."""
+        if not tracks:
+            return
+        for t in tracks:
+            self.library.upsert_track(t)
+        self.library.queue_append([t["id"] for t in tracks])
+        if self.ensure():
+            for t in tracks:
+                self.command("loadfile",
+                             f"https://www.youtube.com/watch?v={t['id']}",
+                             "append")
+
     def play_station(self, station: dict, tracks: list[dict]) -> None:
         """Start a station session: queue = station tracks, context set."""
         self.play_tracks(tracks)
