@@ -131,7 +131,7 @@ class Library:
         """Cached chain for a seed (tracks joined in, rank order)."""
         return self._query(
             """SELECT l.linked_id AS id, l.rank, t.title, t.artist,
-                      t.duration_s, t.thumbnail
+                      t.duration_s, t.thumbnail, t.channel
                  FROM track_links l LEFT JOIN tracks t ON t.id = l.linked_id
                 WHERE l.seed_id = ? ORDER BY l.rank""",
             (seed_id,))

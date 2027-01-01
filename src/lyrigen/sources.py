@@ -297,6 +297,70 @@ def artist_group(artist: str) -> str:
     return re.split(r"\s+(?:&|×|and|with|feat\.?|ft\.?)\s+", a)[0].strip(" ,;")
 
 
+def is_topic_channel(channel: str) -> bool:
+    """Auto-generated artist channels ('X - Topic') are audio uploads
+    whose 'video' is a static album cover."""
+    return (channel or "").strip().endswith("- Topic")
+
+
+_SWAP_JUNK = re.compile(
+    r"\b(live|acoustic|cover|karaoke|remix|8d|sped up|slowed|nightcore|"
+    r"instrumental|backing track|reaction|lesson|tutorial)\b", re.I)
+
+
+def swap_ok(candidate: dict, artist: str, title_norm: str,
+            orig_duration: float) -> bool:
+    """Is this candidate a trustworthy real-video swap for a
+    static-cover upload? Same song (normalized title containment),
+    similar duration (guards against live/album versions), sane
+    channel, and not one of the junk renditions."""
+    if candidate.get("id") in (None, ""):
+        return False
+    if is_topic_channel(candidate.get("channel") or ""):
+        return False
+    if is_compilation(candidate.get("title") or "",
+                      candidate.get("duration_s") or 0):
+        return False
+    if is_not_music(candidate.get("title") or ""):
+        return False
+    if _SWAP_JUNK.search(candidate.get("title") or ""):
+        return False
+    norm = normalize_title(candidate.get("title") or "")
+    if not norm or len(norm) < 4:
+        return False
+    if norm not in title_norm and title_norm not in norm:
+        return False
+    dur = candidate.get("duration_s") or 0
+    if orig_duration and dur:
+        if not (0.6 <= dur / orig_duration <= 1.4):
+            return False
+    return True
+
+
+def find_real_video(cfg: Config, artist: str, title: str,
+                    orig_duration: float = 0,
+                    exclude_id: str = "") -> dict | None:
+    """Search for a real-video upload of the same song (for static-cover
+    'Topic' uploads): '{artist} {title} video', first candidate that
+    passes swap_ok wins."""
+    query = " ".join(x for x in (artist, title, "video") if x)
+    if not query.strip():
+        return None
+    title_norm = normalize_title(title)
+    try:
+        found = search(cfg, query, limit=6)
+    except Exception:  # noqa: BLE001 — best effort
+        return None
+    for c in found:
+        if exclude_id and c.get("id") == exclude_id:
+            continue
+        artist2, title2 = split_artist(c.get("title") or "")
+        c["artist"], c["title"] = artist2 or artist, title2 or title
+        if swap_ok(c, artist, title_norm, orig_duration):
+            return c
+    return None
+
+
 def track_year(title: str) -> int | None:
     """Best-effort song year from the title: an explicit (1977) is the
     year; a (2004 Remaster) anchors the era anyway — close enough for

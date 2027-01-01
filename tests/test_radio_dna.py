@@ -119,3 +119,21 @@ def test_quota_pick_ignore_cap_for_strict_radio():
              t("y4", "Y&T Song Four", "Y&T")]
     out = sources.quota_pick(cands, 4, set(), set(), ignore_artist_cap=True)
     assert len(out) == 4
+
+
+def test_swap_ok_accepts_real_mv_and_rejects_junk():
+    real = {"id": "mv1", "title": "Summertime Girls (Official Music Video)",
+            "artist": "Y&T", "duration_s": 250, "channel": "Y&T"}
+    assert sources.swap_ok(real, "Y&T", "summertime girls", 240)
+    # live version rejected
+    live = dict(real, id="lv1", title="Summertime Girls (Live)", duration_s=300)
+    assert not sources.swap_ok(live, "Y&T", "summertime girls", 240)
+    # topic channel rejected
+    tp = dict(real, id="tp1", channel="Y&T - Topic")
+    assert not sources.swap_ok(tp, "Y&T", "summertime girls", 240)
+    # wrong song rejected
+    other = dict(real, id="ot1", title="Totally Different Song")
+    assert not sources.swap_ok(other, "Y&T", "summertime girls", 240)
+    # wrong duration rejected (some other video entirely)
+    long = dict(real, id="lg1", title="Summertime Girls", duration_s=3600)
+    assert not sources.swap_ok(long, "Y&T", "summertime girls", 240)
